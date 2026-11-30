@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#161a22" />
+    <title>PR Review Agent</title>
+    <link rel="preload" href="/vendor/fonts/plex-sans-400.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/vendor/mermaid.min.js" defer></script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#app">Skip to content</a>
+    <div class="chrome">
+      <header class="topbar">
+        <a href="#/" class="brand" translate="no">PR Review Agent</a>
+        <div id="pr-head" class="pr-head"></div>
+      </header>
+      <nav id="tabs" class="tabs" aria-label="Review pages" hidden></nav>
+    </div>
+    <main id="app" tabindex="-1"></main>
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+    <dialog id="drawer" class="drawer" aria-labelledby="drawer-title"></dialog>
+    <noscript><p class="pad">PR Review Agent needs JavaScript.</p></noscript>
+  </body>
+</html>

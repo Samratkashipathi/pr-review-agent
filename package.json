@@ -1,0 +1,12 @@
+{
+  "name": "pr-review-agent",
+  "version": "0.1.0",
+  "description": "Local web UI that explains a pull request with a headless coding agent (Claude Code or omp)",
+  "type": "module",
+  "bin": { "pr-review-agent": "server.mjs" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test 'test/*.test.mjs'"
+  },
+  "engines": { "node": ">=20" }
+}
