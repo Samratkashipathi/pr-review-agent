@@ -6,6 +6,8 @@ const PAGES = [
   { id: 'concepts', label: '1. Before you read', section: 'overview' },
   { id: 'flow', label: '2. How it flows', section: 'flow' },
   { id: 'changes', label: '3. What changed', section: 'changes' },
+  { id: 'review', label: '4. Code review', section: 'review' },
+  { id: 'since', label: '5. Since last review' },
 ];
 const CATEGORY_LABEL = {
   domain: 'Domain',
@@ -26,7 +28,6 @@ const S = {
   ui: {
     diffMode: matchMedia('(max-width: 800px)').matches ? 'unified' : 'split',
     showNotes: true,
-    showLineEx: true,
     collapsed: null,
     drawer: null,
     jumpTo: null,
@@ -38,6 +39,7 @@ const $head = document.getElementById('pr-head');
 const $tabs = document.getElementById('tabs');
 const $drawer = document.getElementById('drawer');
 const $toasts = document.getElementById('toasts');
+const $update = document.getElementById('update-bar');
 
 // ---------- utils ----------
 
@@ -54,6 +56,21 @@ const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 const numFmt = new Intl.NumberFormat();
 const plural = (n, one, many = `${one}s`) => `${numFmt.format(n)} ${n === 1 ? one : many}`;
 const cap = (s) => (s ? String(s)[0].toUpperCase() + String(s).slice(1) : '');
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+const usd = (n) => (n > 0 && n < 0.01 ? 'under $0.01' : `$${(n ?? 0).toFixed(2)}`);
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const tokensOf = (u) => (u ? (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) : 0);
+// "$0.31 (61K tokens, 85% read from cache)" for one agent run; empty when it was not tracked.
+function costText(t) {
+  if (typeof t?.costUsd !== 'number') return '';
+  const n = tokensOf(t.usage);
+  return `${usd(t.costUsd)}${n ? ` (${compact.format(n)} tokens, ${Math.round(((t.usage.cacheRead ?? 0) / n) * 100)}% read from cache)` : ''}`;
+}
+function duration(t) {
+  const s = Math.max(0, Math.round((t.finishedAt - (t.startedAt ?? t.queuedAt)) / 1000));
+  return s >= 90 ? `${Math.floor(s / 60)} min ${s % 60} s` : plural(s, 'second');
+}
 // Agent-written example output: one-liners may use `code` markdown, multi-line stays preformatted.
 function outBlock(s, cls = '') {
   const t = String(s ?? '').trim();
@@ -153,13 +170,60 @@ function githubLink(file, line) {
   return `https://github.com/${m.owner}/${m.repo}/blob/${m.headOid}/${file.split('/').map(encodeURIComponent).join('/')}${line ? `#L${line}` : ''}`;
 }
 
+const COPY_ICON =
+  '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>' +
+  '<svg class="ok" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// A small button that copies `text`; `what` names it for screen readers ("Copy file path").
+const copyBtn = (text, what) =>
+  `<button type="button" class="copy" data-copy="${esc(text)}" aria-label="Copy ${esc(what)}" title="Copy ${esc(what)}">${COPY_ICON}</button>`;
+
 function fileChip(path, line) {
   const link = githubLink(path, line);
-  const label = `${esc(path)}${line ? `:${line}` : ''}`;
-  return link
-    ? `<a class="file-chip" href="${link}" target="_blank" rel="noreferrer" translate="no">${label}<span class="sr-only"> (opens GitHub)</span></a>`
-    : `<code class="file-chip" translate="no">${label}</code>`;
+  const ref = `${path}${line ? `:${line}` : ''}`;
+  const chip = link
+    ? `<a class="file-chip" href="${link}" target="_blank" rel="noreferrer" translate="no">${esc(ref)}<span class="sr-only"> (opens GitHub)</span></a>`
+    : `<code class="file-chip" translate="no">${esc(ref)}</code>`;
+  return `<span class="chip-group">${chip}${copyBtn(ref, 'file path')}</span>`;
 }
+
+// A file-path chip that jumps to the file in the diff, with its copy button.
+const jumpChip = (path) =>
+  `<span class="chip-group"><button type="button" class="file-chip" data-file-jump="${esc(path)}" aria-label="Show ${esc(path)} in the diff" translate="no">${esc(path)}</button>${copyBtn(path, 'file path')}</span>`;
+
+const $live = Object.assign(document.createElement('div'), { className: 'sr-only' });
+$live.setAttribute('aria-live', 'polite');
+document.body.append($live);
+
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    return toast('The browser blocked clipboard access. Select the text and copy it instead.', 'error');
+  }
+  btn.classList.add('copied');
+  $live.textContent = 'Copied to the clipboard.';
+  clearTimeout(btn.copyTimer);
+  btn.copyTimer = setTimeout(() => {
+    btn.classList.remove('copied');
+    $live.textContent = '';
+  }, 1500);
+}
+
+// Every code or output block gets a copy button, whichever view rendered it.
+function addPreCopy(root) {
+  const pres = root.matches('pre') ? [root] : root.querySelectorAll('pre');
+  for (const pre of pres) {
+    if (pre.parentElement?.classList.contains('pre-wrap') || pre.closest('.diagram')) continue;
+    const wrap = document.createElement('div');
+    wrap.className = 'pre-wrap';
+    pre.replaceWith(wrap);
+    wrap.append(pre, h(`<button type="button" class="copy" data-copy-pre aria-label="Copy code" title="Copy code">${COPY_ICON}</button>`));
+  }
+}
+new MutationObserver((muts) => {
+  for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) addPreCopy(n);
+}).observe(document.body, { childList: true, subtree: true });
 
 // Re-renders a keyed region only when its signature changes, so polling does
 // not reset scroll position, open details, focus, or in-flight diagram renders.
@@ -251,12 +315,15 @@ async function onRoute() {
     S.review = null;
     S.rev = 0;
     closeDrawer();
+    renderUpdateBar();
     return renderHome();
   }
   if (prev.id !== S.route.id) {
     S.review = null;
     S.rev = 0;
     S.ui.collapsed = null;
+    S.check = null;
+    S.checkedFor = null;
     closeDrawer();
   }
   $app.replaceChildren();
@@ -268,7 +335,9 @@ async function onRoute() {
 
 function anyActive(r) {
   if (!r || r.status === 'preparing') return true;
-  return [r.sections, r.terms, r.blocks, r.selections].some((g) => Object.values(g ?? {}).some(isActive));
+  if ([r.sections, r.terms, r.blocks, r.selections].some((g) => Object.values(g ?? {}).some(isActive))) return true;
+  if (Object.values(r.chats ?? {}).some((t) => t.messages.some(isActive))) return true;
+  return isActive(r.update) || isActive(r.since?.analysis);
 }
 
 async function poll() {
@@ -378,12 +447,17 @@ async function renderHome() {
       <h2 id="recent-title" tabindex="-1">Recent reviews</h2>
       ${
         list.length
-          ? `<ul class="recent">${list
+          ? `<p class="sub">${usd(list.reduce((a, r) => a + (r.cost?.totalUsd ?? 0), 0))} spent across ${plural(list.length, 'review')}${
+              list.some((r) => r.cost?.untracked) ? ', not counting runs from before cost tracking' : ''
+            }.</p>
+            <ul class="recent">${list
               .map(
                 (r) => `<li>
               <div class="recent-main">
                 <a href="#/r/${r.id}/concepts">${esc(r.title)}</a>
-                <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><time datetime="${new Date(r.createdAt).toISOString()}">${dateFmt.format(r.createdAt)}</time></p>
+                <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><time datetime="${new Date(r.createdAt).toISOString()}">${dateFmt.format(r.createdAt)}</time>${
+                  r.cost ? `<span class="cost">${r.cost.totalUsd || !r.cost.untracked ? `Cost ${usd(r.cost.totalUsd)}` : 'Cost not tracked'}</span>` : ''
+                }</p>
               </div>
               <span class="pill ${r.status}">${{ preparing: 'Loading', ready: 'Ready', error: 'Failed' }[r.status] ?? r.status}</span>
               <button type="button" class="quiet danger" data-delete-review="${r.id}" aria-label="Delete review: ${esc(r.title)}">Delete</button>
@@ -426,39 +500,58 @@ async function submitReview(ev) {
 
 // ---------- review shell ----------
 
+const COST_PARTS = { pages: 'pages', review: 'code review', terms: 'terms', lines: 'line by line', questions: 'code questions', chats: 'chat', updates: 'new commits', setup: 'shared context' };
+
 function renderHeader() {
   const r = S.review;
   const m = r.meta;
   const d = r.diff;
   document.title = `${m.title} | PR Review Agent`;
   const engine = `${esc(r.input.engine)}${r.input.model ? ` (${esc(r.input.model)})` : ''}`;
+  const c = r.cost;
+  const breakdown = c
+    ? Object.entries(c.parts)
+        .filter(([, v]) => v > 0)
+        .map(([k, v]) => `${COST_PARTS[k] ?? k} ${usd(v)}`)
+        .join(', ')
+    : '';
   $head.replaceChildren(
     h(`
     <h1 class="pr-title" title="${esc(m.title)}">${m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noreferrer">${esc(m.title)}</a>` : esc(m.title)}</h1>
     <div class="pr-meta">
-      ${m.number ? `<span translate="no">${esc(m.owner)}/${esc(m.repo)} #${m.number}</span>` : ''}
+      ${m.number ? `<span translate="no">${esc(m.owner)}/${esc(m.repo)} #${m.number}${m.url ? copyBtn(m.url, 'pull request link') : ''}</span>` : ''}
       ${m.author ? `<span>by ${esc(m.author)}</span>` : ''}
-      ${m.baseRef ? `<span><code translate="no">${esc(m.headRef)}</code> into <code translate="no">${esc(m.baseRef)}</code></span>` : ''}
+      ${
+        m.baseRef
+          ? `<span><code translate="no">${esc(m.headRef)}</code>${copyBtn(m.headRef, 'branch name')} into <code translate="no">${esc(m.baseRef)}</code>${copyBtn(m.baseRef, 'base branch name')}</span>`
+          : ''
+      }
       ${d ? `<span><b class="add">+${numFmt.format(d.additions)}</b> <b class="del">−${numFmt.format(d.deletions)}</b> in ${plural(d.files.length, 'file')}</span>` : ''}
       <span>${engine}${r.workspace && !r.workspace.missing ? '' : ', diff only'}</span>
+      ${c ? `<span class="cost" title="${esc(breakdown)}">Cost so far ${usd(c.totalUsd)}${c.untracked ? `, plus ${plural(c.untracked, 'earlier run')} not tracked` : ''}</span>` : ''}
     </div>`),
   );
 }
 
 // Each tab carries its page's agent status, so progress is visible from any page.
+// The chat button opens the conversation panel from any page.
 function renderTabs() {
   $tabs.hidden = false;
+  const panelList = S.ui.drawer?.kind === 'list';
   $tabs.replaceChildren(
     h(
-      PAGES.map((p) => {
-        const t = S.review.sections[p.section];
+      PAGES.filter((p) => p.id !== 'since' || S.review.since).map((p) => {
+        const t = p.id === 'since' ? S.review.since.analysis : S.review.sections[p.section];
         const status = isActive(t)
           ? '<span class="spinner sm" aria-hidden="true"></span><span class="sr-only">(working)</span>'
           : t?.status === 'error'
             ? '<span class="tab-flag">failed</span>'
-            : '';
+            : isStale(t)
+              ? '<span class="tab-flag outdated">outdated</span>'
+              : '';
         return `<a href="#/r/${S.review.id}/${p.id}" ${p.id === S.route.page ? 'aria-current="page"' : ''}>${esc(p.label)} ${status}</a>`;
-      }).join(''),
+      }).join('') +
+        `${S.review.meta.number ? '<button type="button" class="quiet tab-action" data-check-updates>Check for new commits</button>' : ''}<button type="button" class="chat-toggle" data-open-panel="list" aria-pressed="${panelList}">Chat</button>`,
     ),
   );
 }
@@ -467,6 +560,7 @@ function renderReview() {
   const r = S.review;
   refreshTermRe();
   renderHeader();
+  renderUpdateBar();
   if (r.status !== 'ready') {
     $tabs.hidden = true;
     delete $app.dataset.page;
@@ -484,24 +578,176 @@ function renderReview() {
     );
     return;
   }
+  handleUpdateResult(r);
+  if (S.ui.collapsedFor !== r.meta.headOid) {
+    S.ui.collapsed = null;
+    S.ui.collapsedFor = r.meta.headOid;
+  }
+  if (r.meta.number && S.checkedFor !== r.id) {
+    S.checkedFor = r.id;
+    checkForUpdates({ quiet: true });
+  }
   renderTabs();
   if ($app.dataset.page !== S.route.page || $app.dataset.review !== r.id) {
     $app.replaceChildren();
     $app.dataset.page = S.route.page;
     $app.dataset.review = r.id;
   }
-  ({ concepts: renderConcepts, flow: renderFlow, changes: renderChanges })[S.route.page]();
+  ({ concepts: renderConcepts, flow: renderFlow, changes: renderChanges, review: renderCodeReview, since: renderSince })[S.route.page]();
   renderDrawer();
 }
 
-const retrySection = (name) => `<button type="button" data-retry-section="${name}">Run again</button>`;
+const runSectionBtn = (name, label = 'Run again', cls = '') => `<button type="button" class="${cls}" data-run-section="${name}">${esc(label)}</button>`;
+
+// "Written in 2 min 10 s for $0.31 (…)" under a page, with a button to run it again.
+const sectionMeta = (name, t, verb = 'Written') =>
+  t?.status === 'done' && t.finishedAt
+    ? `<p class="run-meta">${verb} in ${duration(t)}${costText(t) ? ` for ${costText(t)}` : ''}. ${runSectionBtn(name, 'Run again', 'link')}</p>`
+    : '';
+
+// ---------- new commits: check, update, and what changed since the last review ----------
+
+const short = (oid) => String(oid ?? '').slice(0, 7);
+// A section written for an older head than the one the review now points at.
+const isStale = (t) => !!(t?.headOid && S.review?.meta.headOid && t.headOid !== S.review.meta.headOid);
+
+async function checkForUpdates({ quiet = false } = {}) {
+  const id = S.review.id;
+  try {
+    const res = await api(`/reviews/${id}/check`, { method: 'POST', body: {} });
+    if (S.review?.id !== id) return;
+    S.check = res;
+    renderUpdateBar();
+    if (!quiet && res.upToDate) toast('No new commits. This review covers the latest code.');
+  } catch (e) {
+    if (!quiet) toast(e.message, 'error');
+  }
+}
+
+function renderUpdateBar() {
+  const r = S.review;
+  let html = '';
+  if (r?.status === 'ready' && S.route.view === 'review') {
+    const u = r.update;
+    if (u?.status === 'running') {
+      html = '<span class="spinner sm" aria-hidden="true"></span><p>Fetching the new commits and comparing them with the reviewed version…</p>';
+    } else if (u?.status === 'error' && S.ui.updateErrorSeen !== u.finishedAt) {
+      html = `<p><b>The review could not be updated.</b> ${esc(u.error)}</p>
+        <button type="button" data-update-review>Try again</button><button type="button" class="quiet" data-dismiss-update="${u.finishedAt}">Dismiss</button>`;
+    } else if (S.check && S.check.reviewedOid === r.meta.headOid && !S.check.upToDate) {
+      const n = S.check.newCommits;
+      html = `<p>${n === null ? 'New commits were pushed since this review.' : `${plural(n, 'new commit')} pushed since this review.`} Only the new changes are analysed.</p>
+        <button type="button" class="primary" data-update-review>Review the new commits</button>`;
+    }
+  }
+  if ($update.dataset.sig === html) return;
+  $update.dataset.sig = html;
+  $update.hidden = !html;
+  $update.replaceChildren(h(html));
+}
+
+// After an update the user asked for: open page 4, or say there was nothing new.
+function handleUpdateResult(r) {
+  const u = r.update;
+  if (u?.status !== 'done' || S.ui.updateSeen === u.finishedAt) return;
+  S.ui.updateSeen = u.finishedAt;
+  S.check = null;
+  if (!S.ui.updateRequested) return;
+  S.ui.updateRequested = false;
+  if (u.upToDate) toast('No new commits. This review covers the latest code.');
+  else location.hash = `#/r/${r.id}/since`;
+}
+
+// Notice at the top of a page whose analysis describes an older commit.
+function staleRegion(name, t) {
+  region($app, 'stale', `${t?.headOid}|${S.review.meta.headOid}|${t?.status}`, () =>
+    isStale(t)
+      ? `<section class="page reading"><div class="stale" role="note">
+          <p>This page describes commit <code>${short(t.headOid)}</code>. The PR is now at <code>${short(S.review.meta.headOid)}</code>.${
+            S.review.since ? ` <a href="#/r/${S.review.id}/since">5. Since last review</a> explains only the new changes.` : ''
+          }</p>
+          ${runSectionBtn(name, 'Re-run for the latest commit')}
+        </div></section>`
+      : '',
+  );
+}
+
+function renderSince() {
+  const r = S.review;
+  const s = r.since;
+  if (!s) {
+    region($app, 'since-none', 'none', () => '<section class="page reading"><p class="empty">No new commits have been reviewed yet. Use “Check for new commits” at the top.</p></section>');
+    return;
+  }
+  const t = s.analysis;
+  const sig = `${s.toOid}|${sigOf(t)}`;
+  linkOnce(region($app, 'since-summary', sig, () => sinceSummaryHtml(s, t)));
+  if (!s.diff.files.length) return;
+  const src = diffSource('since');
+  const diffEl = region($app, 'since-diff', `${r.id}|${S.ui.diffMode}|${sig}`, () => renderDiffTool(src));
+  fillNotes(diffEl, src);
+}
+
+function sinceSummaryHtml(s, t) {
+  const whatOf = (sha) => t?.data?.commits?.find((c) => c.sha && (sha.startsWith(c.sha) || c.sha.startsWith(sha.slice(0, 7))))?.what;
+  const head = `
+    <section class="page reading" aria-labelledby="h-since">
+      <h2 id="h-since">Since last review</h2>
+      <p class="sub">From <code>${short(s.fromOid)}</code> to <code>${short(s.toOid)}</code>, updated ${dateFmt.format(s.at)}.${
+        s.diff.files.length ? ` ${plural(s.diff.files.length, 'file')} changed: <b class="add">+${s.diff.additions}</b> <b class="del">−${s.diff.deletions}</b>.` : ''
+      }</p>
+      ${s.rebased ? '<p class="stale">The branch was rebased or force-pushed. The comparison covers only files this PR touches, so changes that came from the new base are left out.</p>' : ''}
+      ${s.merged && s.diff.files.length ? '<p class="stale">A merge from another branch is among the new commits. Its changes to this PR\'s files are included below.</p>' : ''}
+      ${
+        s.commits.length
+          ? `<h3>New commits</h3><ol class="commits">${s.commits
+              .map((c) => {
+                const what = whatOf(c.sha);
+                return `<li><code translate="no">${short(c.sha)}</code>${copyBtn(c.sha, 'commit SHA')} <span>${esc(c.title)}</span> <span class="sub">${esc(c.author)}</span>${what ? `<p class="sub">${mdi(what)}</p>` : ''}</li>`;
+              })
+              .join('')}</ol>`
+          : ''
+      }
+    </section>`;
+  if (!s.diff.files.length) {
+    return `${head}<section class="page reading"><p class="empty">The new commits change no file in this PR, for example a merge of the base branch.</p></section>`;
+  }
+  const pending = taskState(t, { label: 'Reviewing only the new changes…', retry: '<button type="button" data-since-retry>Run again</button>' });
+  if (pending) return `${head}<section class="page reading">${pending}</section>`;
+  const d = t.data;
+  const word = { resolved: 'Resolved', partly: 'Partly', open: 'Still open' };
+  const tone = { resolved: 'low', partly: 'medium', open: 'high' };
+  return `${head}
+    <section class="page reading" aria-labelledby="h-since-what"><h2 id="h-since-what">What the new commits do</h2><div class="md prose">${md(d.summary)}</div></section>
+    ${
+      d.addressed.length
+        ? `<section class="page reading" aria-labelledby="h-addressed"><h2 id="h-addressed">Concerns from the last review</h2><ul class="risks">${d.addressed
+            .map(
+              (a) => `<li><span class="risk ${tone[a.status] ?? 'medium'}">${word[a.status] ?? esc(a.status)}</span>
+                <div><p>${mdi(a.concern)}</p><p class="sub">${mdi(a.evidence)}</p></div></li>`,
+            )
+            .join('')}</ul></section>`
+        : ''
+    }
+    <section class="page reading" aria-labelledby="h-newrisk"><h2 id="h-newrisk">New risks</h2>${
+      d.new_risks.length
+        ? `<ul class="risks">${d.new_risks
+            .map(
+              (x) => `<li><span class="risk ${esc(x.severity)}">${esc(cap(x.severity))}</span>
+                <div><p>${mdi(x.risk)}</p><p class="sub">${mdi(x.mitigation)}</p></div></li>`,
+            )
+            .join('')}</ul>`
+        : '<p class="empty">The agent flagged no new risks.</p>'
+    }</section>`;
+}
 
 // ---------- page 1: before you read ----------
 
 function renderConcepts() {
   const t = S.review.sections.overview;
+  staleRegion('overview', t);
   const sig = sigOf(t);
-  const pending = taskState(t, { label: 'Reading the PR and the code it touches…', retry: retrySection('overview') });
+  const pending = taskState(t, { label: 'Reading the PR and the code it touches…', retry: runSectionBtn('overview') });
   if (pending) {
     region($app, 'overview-state', sig, () => `<section class="page reading">${pending}</section>`);
     return;
@@ -509,6 +755,14 @@ function renderConcepts() {
   $app.querySelector(':scope > [data-region="overview-state"]')?.remove();
   const o = t.data;
   const prereqEl = region($app, 'summary', sig, () => `
+    ${
+      o.eli5
+        ? `<section class="page reading" aria-labelledby="h-eli5">
+      <h2 id="h-eli5">In plain words</h2>
+      <div class="eli5 md prose">${md(o.eli5)}</div>
+    </section>`
+        : ''
+    }
     <section class="page reading" aria-labelledby="h-what">
       <h2 id="h-what">What this PR does</h2>
       <p class="purpose">${mdi(o.purpose)}</p>
@@ -559,7 +813,7 @@ function renderConcepts() {
           .map(
             (g) => `
           <li class="term-card no-terms">
-            <h4><button type="button" class="term-open" data-term="${esc(g.term)}" translate="no">${esc(g.term)}</button></h4>
+            <h4><button type="button" class="term-open" data-term="${esc(g.term)}" translate="no">${esc(g.term)}</button>${copyBtn(g.term, `term ${g.term}`)}</h4>
             <p>${mdi(g.short_definition)}</p>
             ${g.example ? `<div class="ex md">${md(g.example)}</div>` : ''}
             ${termBadge(g.term)}
@@ -571,17 +825,117 @@ function renderConcepts() {
           : '<p class="empty">The agent listed no unfamiliar terms for this PR.</p>'
       }
     </section>
-    ${
-      o.reading_order.length
-        ? `<section class="page reading" aria-labelledby="h-order">
-      <h2 id="h-order">Read the files in this order</h2>
-      <ol class="read-order">${o.reading_order.map((r) => `<li>${fileChip(r.file)} <span>${mdi(r.why)}</span></li>`).join('')}</ol>
-    </section>`
-        : ''
-    }`;
+    ${readingOrderHtml('h-order')}
+    <section class="page reading">${sectionMeta('overview', t)}</section>`;
   });
   linkOnce(prereqEl);
   linkOnce(glossEl);
+}
+
+// ---------- page 4: code review against the team's skills ----------
+
+const VERDICT = { approve: ['Approve', 'low'], comment: ['Comment', 'medium'], request_changes: ['Request changes', 'high'] };
+const FINDING_TONE = { blocker: 'high', major: 'high', minor: 'medium', nit: 'low' };
+
+// A finding as markdown, ready to paste as a PR review comment.
+const findingMarkdown = (f) =>
+  [
+    `**${cap(f.severity)}: ${f.title}**`,
+    f.file ? `\`${f.file}${f.line ? `:${f.line}` : ''}\`${f.rule && f.rule !== 'general' ? ` (${f.rule})` : ''}` : '',
+    f.detail,
+    f.suggestion ? `**Suggested fix**\n\n${f.suggestion}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+function renderCodeReview() {
+  const r = S.review;
+  const t = r.sections.review;
+  staleRegion('review', t);
+  if (!t) loadSkills();
+  const k = S.skills?.id === r.id ? S.skills.state : '';
+  const el = region($app, 'review', `${sigOf(t)}|${k}`, () => {
+    if (!t) return reviewIntroHtml();
+    const pending = taskState(t, { label: 'Reading the skills that apply and checking the code against them…', retry: runSectionBtn('review') });
+    if (pending) return `<section class="page reading">${pending}</section>`;
+    return reviewResultHtml(t);
+  });
+  linkOnce(el);
+}
+
+// The skills and rules files the review would check, shown before it runs.
+async function loadSkills() {
+  const id = S.review.id;
+  if (S.skills?.id === id) return;
+  S.skills = { id, state: 'loading' };
+  try {
+    S.skills = { id, state: 'done', ...(await api(`/reviews/${id}/skills`)) };
+  } catch (e) {
+    S.skills = { id, state: 'error', error: e.message };
+  }
+  if (S.review?.id === id && S.route.page === 'review') renderCodeReview();
+}
+
+function reviewIntroHtml() {
+  const k = S.skills;
+  let found = '<p class="sub">Finding skills…</p>';
+  if (k?.state === 'error') found = `<p class="field-error">${esc(k.error)}</p>`;
+  if (k?.state === 'done') {
+    const repo = k.skills.filter((s) => s.source === 'repo').length;
+    found = `<p>Found ${plural(repo, 'skill')} in the repo, ${plural(k.skills.length - repo, 'global skill')} and ${plural(k.rules.length, 'rules file')}.</p>
+      <details class="skill-list"><summary>Show them</summary><ul>${k.skills
+        .map((s) => `<li><span class="pill">${esc(s.source)}</span> <b translate="no">${esc(s.name)}</b> <span class="sub">${esc(clip(s.description, 180))}</span></li>`)
+        .join('')}${k.rules.map((p) => `<li><span class="pill">rules</span> <code translate="no">${esc(p)}</code></li>`).join('')}</ul></details>`;
+  }
+  return `<section class="page reading" aria-labelledby="h-cr"><div class="cta">
+    <h2 id="h-cr">Code review</h2>
+    <p>The agent goes through every skill and rules file below, reads the ones that apply to this PR in full, and checks the code against them. It reports each problem with its file, line, the rule it breaks and a suggested fix. It runs only when you ask.</p>
+    ${found}
+    ${runSectionBtn('review', 'Run code review', 'primary')}
+  </div></section>`;
+}
+
+function reviewResultHtml(t) {
+  const d = t.data;
+  const [verdict, tone] = VERDICT[d.verdict] ?? [cap(d.verdict), 'medium'];
+  const inDiff = new Set(S.review.diff.files.map((f) => f.path));
+  const applied = d.skills.filter((s) => s.applies).length;
+  return `
+    <section class="page reading" aria-labelledby="h-cr">
+      <h2 id="h-cr">Code review</h2>
+      <div class="risk-line"><span class="risk ${tone}">${esc(verdict)}</span><div class="md">${md(d.summary)}</div></div>
+    </section>
+    <section class="page reading" aria-labelledby="h-find">
+      <h2 id="h-find">Findings</h2>
+      ${
+        d.findings.length
+          ? `<ul class="risks findings">${d.findings
+              .map(
+                (f) => `<li><span class="risk ${FINDING_TONE[f.severity] ?? 'medium'}">${esc(cap(f.severity))}</span>
+          <div>
+            <p class="finding-title"><b>${mdi(f.title)}</b>${copyBtn(findingMarkdown(f), 'finding as a PR comment')}</p>
+            <p class="files">${f.file ? fileChip(f.file, f.line || undefined) : ''}${
+              inDiff.has(f.file) ? `<button type="button" class="quiet" data-file-jump="${esc(f.file)}">Show in diff</button>` : ''
+            }<span class="rule" translate="no">${esc(f.rule)}</span></p>
+            <div class="md prose">${md(f.detail)}</div>
+            ${f.suggestion ? `<div class="example"><p class="example-label">Suggested fix</p><div class="md">${md(f.suggestion)}</div></div>` : ''}
+          </div></li>`,
+              )
+              .join('')}</ul>`
+          : '<p class="empty">No problems found against the skills and rules checked.</p>'
+      }
+    </section>
+    <section class="page reading" aria-labelledby="h-skills">
+      <h2 id="h-skills">Skills checked</h2>
+      <p class="sub">${applied} of ${plural(d.skills.length, 'skill and rules file', 'skills and rules files')} applied to this PR.</p>
+      <div class="table-wrap"><table class="grid"><thead><tr><th scope="col">Skill or rules file</th><th scope="col">Source</th><th scope="col">Applies</th><th scope="col">Why</th></tr></thead><tbody>
+      ${[...d.skills]
+        .sort((a, b) => b.applies - a.applies)
+        .map((s) => `<tr><th scope="row" translate="no">${esc(s.name)}</th><td>${esc(s.source)}</td><td>${s.applies ? 'Yes' : 'No'}</td><td>${mdi(s.why)}</td></tr>`)
+        .join('')}
+      </tbody></table></div>
+      ${sectionMeta('review', t, 'Reviewed')}
+    </section>`;
 }
 
 function termBadge(term) {
@@ -591,10 +945,15 @@ function termBadge(term) {
   return t.status === 'done' ? '<p class="badge done">Explored</p>' : '<p class="badge failed">Exploring failed</p>';
 }
 
-// ---------- side panel: term deep dive or selection Q&A ----------
+// ---------- side panel: term, code question or chat, docked beside the page ----------
+// Every view except the list has a conversation underneath for follow-up questions.
+
+const threadKey = (dr) => (dr.kind === 'term' ? `term:${dr.key}` : dr.kind === 'sel' ? `sel:${dr.key}` : dr.kind === 'chat' ? dr.key : null);
+const viewForThread = (key) =>
+  key.startsWith('term:') ? { kind: 'term', key: key.slice(5) } : key.startsWith('sel:') ? { kind: 'sel', key: key.slice(4) } : { kind: 'chat', key };
 
 async function openTerm(term) {
-  openDrawer({ kind: 'term', key: term });
+  openPanel({ kind: 'term', key: term });
   try {
     await api(`/reviews/${S.review.id}/terms`, { method: 'POST', body: { term } });
   } catch (e) {
@@ -604,55 +963,179 @@ async function openTerm(term) {
 }
 
 function openSelection(sid) {
-  openDrawer({ kind: 'sel', key: sid });
+  openPanel({ kind: 'sel', key: sid });
 }
 
-function openDrawer(dr) {
-  S.ui.drawer = dr;
-  $drawer.dataset.sig = '';
+let panelOpener = null;
+function openPanel(view, { focus = true, opener = null } = {}) {
+  if (!$drawer.open) {
+    panelOpener = opener ?? (document.activeElement?.closest('.ask-pop') ? null : document.activeElement);
+    $drawer.show();
+    document.body.classList.add('panel-open');
+  }
+  S.ui.drawer = view;
   renderDrawer();
-  if (!$drawer.open) $drawer.showModal();
-  $drawer.querySelector('.drawer-body')?.scrollTo(0, 0);
+  if (S.review?.status === 'ready') renderTabs();
+  if (focus) $drawer.querySelector('#drawer-title')?.focus({ preventScroll: true });
 }
 
 function closeDrawer() {
-  S.ui.drawer = null;
-  if ($drawer.open) $drawer.close();
+  if (!$drawer.open) return;
+  $drawer.close();
 }
 
 $drawer.addEventListener('close', () => {
   S.ui.drawer = null;
-});
-// A click on the dimmed backdrop lands on the <dialog> itself, outside its box.
-$drawer.addEventListener('click', (ev) => {
-  if (ev.target !== $drawer) return;
-  const r = $drawer.getBoundingClientRect();
-  if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) closeDrawer();
+  delete $drawer.dataset.view;
+  document.body.classList.remove('panel-open');
+  if (S.review?.status === 'ready' && S.route.view === 'review') renderTabs();
+  if (panelOpener?.isConnected) panelOpener.focus({ preventScroll: true });
+  panelOpener = null;
 });
 
-function renderDrawer() {
-  const dr = S.ui.drawer;
-  if (!dr || !S.review) return;
-  const task = dr.kind === 'term' ? S.review.terms[dr.key] : S.review.selections?.[dr.key];
-  const sig = `${dr.kind}|${dr.key}|${sigOf(task)}|${termSig}`;
-  if ($drawer.dataset.sig === sig) return;
-  $drawer.dataset.sig = sig;
-  $drawer.replaceChildren(h(dr.kind === 'term' ? termDrawerHtml(dr.key, task) : selectionDrawerHtml(dr.key, task)));
-  for (const el of $drawer.querySelectorAll('.md, .explain, .related li')) linkTerms(el);
+function panelTitle(dr) {
+  if (dr.kind === 'term') return `<code translate="no">${esc(dr.key)}</code>`;
+  if (dr.kind === 'sel') {
+    const s = S.review.selections?.[dr.key];
+    return s ? `<span translate="no">${esc(s.file.split('/').pop())}</span>, ${selRange(s)}` : 'Your question';
+  }
+  if (dr.kind === 'list') return 'Chat about this PR';
+  const first = S.review.chats?.[dr.key]?.messages[0];
+  return esc(clip(first?.text || first?.quote || 'Conversation', 90));
 }
 
-const drawerHead = (title) => `
+// Rebuilds the panel frame only when the view changes, so polling never wipes what
+// the user is typing; the base content and the conversation re-render independently.
+function renderDrawer() {
+  const dr = S.ui.drawer;
+  if (!dr || !S.review || !$drawer.open) return;
+  const key = threadKey(dr);
+  const viewId = `${dr.kind}|${dr.key ?? ''}`;
+  let fresh = false;
+  if ($drawer.dataset.view !== viewId) {
+    $drawer.dataset.view = viewId;
+    $drawer.replaceChildren(h(`${drawerHead(panelTitle(dr), dr.kind !== 'list')}<div class="drawer-body"></div>${composerHtml(dr, key)}`));
+    fresh = true;
+  }
+  const body = $drawer.querySelector('.drawer-body');
+  if (dr.kind === 'list') {
+    linkOnce(region(body, 'base', chatListSig(), chatListHtml));
+  } else if (dr.kind !== 'chat') {
+    const task = dr.kind === 'term' ? S.review.terms[dr.key] : S.review.selections?.[dr.key];
+    linkOnce(region(body, 'base', `${sigOf(task)}|${termSig}`, () => (dr.kind === 'term' ? termBaseHtml(dr.key, task) : selectionBaseHtml(dr.key, task))));
+  }
+  const th = key ? S.review.chats?.[key] : null;
+  const msgs = th?.messages ?? [];
+  const last = msgs[msgs.length - 1];
+  linkOnce(region(body, 'thread', `${msgs.length}|${sigOf(last)}|${termSig}`, () => threadHtml(dr, th)));
+  const prev = Number(body.dataset.count || 0);
+  body.dataset.count = String(msgs.length);
+  if ((fresh && dr.kind === 'chat') || (S.ui.scrollThread && msgs.length > prev)) {
+    S.ui.scrollThread = false;
+    body.scrollTop = body.scrollHeight;
+  }
+  const send = $drawer.querySelector('form.chat-form button[type="submit"]');
+  if (send && !send.dataset.sending) send.disabled = isActive(last);
+}
+
+const drawerHead = (title, withList) => `
   <header class="drawer-head">
-    <h2 id="drawer-title">${title}</h2>
-    <button type="button" class="quiet" data-close-drawer>Close</button>
+    <h2 id="drawer-title" tabindex="-1">${title}</h2>
+    <div class="head-actions">
+      ${withList ? '<button type="button" class="quiet" data-open-panel="list">All chats</button>' : ''}
+      <button type="button" class="quiet" data-close-drawer>Close</button>
+    </div>
   </header>`;
 
-const runMeta = (t, retryAttr) =>
-  `<p class="run-meta">Answered in ${plural(Math.round((t.finishedAt - (t.startedAt ?? t.queuedAt)) / 1000), 'second')}${
-    t.costUsd ? `, cost $${t.costUsd.toFixed(2)}` : ''
-  }. <button type="button" class="link" ${retryAttr}>Run again</button></p>`;
+function composerHtml(dr, key) {
+  const label =
+    dr.kind === 'list'
+      ? 'Ask anything about this PR'
+      : dr.kind === 'term'
+        ? `Ask about ${dr.key}`
+        : dr.kind === 'sel'
+          ? 'Ask a follow-up about these lines'
+          : 'Ask a follow-up';
+  return `<form class="chat-form" data-thread="${esc(key ?? '')}">
+    <label for="chat-q">${esc(label)}</label>
+    <textarea id="chat-q" name="q" rows="2" required></textarea>
+    <div class="chat-actions"><p class="hint">Select text to quote it. ⌘ Enter sends.</p><button type="submit" class="primary">Send</button></div>
+  </form>`;
+}
 
-function termDrawerHtml(term, t) {
+const runMeta = (t, retryAttr) =>
+  `<p class="run-meta">Answered in ${duration(t)}${costText(t) ? ` for ${costText(t)}` : ''}. <button type="button" class="link" ${retryAttr}>Run again</button></p>`;
+
+const relatedList = (items) =>
+  items?.length ? `<ul class="related">${items.map((r) => `<li>${fileChip(r.file, r.line)} ${mdi(r.why)}</li>`).join('')}</ul>` : '';
+
+function threadHtml(dr, th) {
+  const msgs = th?.messages ?? [];
+  if (!msgs.length) {
+    return dr.kind === 'chat' ? '<p class="empty">No messages yet.</p>' : '';
+  }
+  const items = msgs.map((m, i) => {
+    if (m.role === 'user') {
+      return `<li class="msg user"><p class="who">You</p>
+        ${m.quote ? `<blockquote class="quote"><p>${esc(m.quote)}</p>${m.where ? `<footer>${esc(m.where)}</footer>` : ''}</blockquote>` : ''}
+        ${m.text ? `<p class="ask">${esc(m.text)}</p>` : ''}</li>`;
+    }
+    const retry = i === msgs.length - 1 ? `<button type="button" data-chat-retry="${esc(th.key)}">Run again</button>` : '';
+    const state = taskState(m, { label: 'Reading the code to answer…', retry });
+    return `<li class="msg agent"><p class="who">Agent${m.status === 'done' ? copyBtn(m.data.answer, 'answer') : ''}</p>${
+      state ?? `<div class="md">${md(m.data.answer)}</div>${relatedList(m.data.related)}${costText(m) ? `<p class="run-meta">${costText(m)}</p>` : ''}`
+    }</li>`;
+  });
+  const heading = dr.kind === 'chat' ? '<h3 id="thread-h" class="sr-only">Conversation</h3>' : '<h3 id="thread-h">Follow-up questions</h3>';
+  return `<section class="dsec thread" aria-labelledby="thread-h">${heading}<ol class="msgs">${items.join('')}</ol></section>`;
+}
+
+// Every conversation in this review: code questions, term follow-ups and free chats.
+function chatEntries() {
+  const r = S.review;
+  const status = (t) => ({ done: 'Answered', error: 'Failed', running: 'Working', queued: 'Waiting', pending: 'Waiting' })[t?.status] ?? '';
+  const out = [];
+  for (const [sid, s] of Object.entries(r.selections ?? {})) {
+    const th = r.chats?.[`sel:${sid}`];
+    out.push({
+      view: `sel|${sid}`,
+      title: s.question || 'Explain these lines',
+      sub: `${s.file.split('/').pop()}, ${selRange(s)}${th ? `, ${plural(th.messages.length / 2, 'follow-up')}` : ''}`,
+      status: status(th ? th.messages[th.messages.length - 1] : s),
+      at: th?.updatedAt ?? s.createdAt,
+    });
+  }
+  for (const th of Object.values(r.chats ?? {})) {
+    if (th.kind === 'sel') continue;
+    const first = th.messages[0];
+    out.push({
+      view: th.kind === 'term' ? `term|${th.ref}` : `chat|${th.key}`,
+      title: th.kind === 'term' ? `About ${th.ref}` : clip(first?.text || first?.quote || 'Conversation', 120),
+      sub: th.kind === 'term' ? plural(th.messages.length / 2, 'question') : first?.quote ? `Quoted from ${first.where || 'the page'}` : 'Question about the PR',
+      status: status(th.messages[th.messages.length - 1]),
+      at: th.updatedAt,
+    });
+  }
+  return out.sort((a, b) => b.at - a.at);
+}
+
+const chatListSig = () => chatEntries().map((e) => `${e.view}:${e.status}:${e.at}`).join(',');
+
+function chatListHtml() {
+  const entries = chatEntries();
+  if (!entries.length) {
+    return `<p class="empty">No conversations yet. Ask anything below, select text on any page to ask about it, or select code in the diff.</p>`;
+  }
+  return `<ul class="qlist">${entries
+    .map(({ view, title, sub, status }) => {
+      const [kind, ...rest] = view.split('|');
+      return `<li><button type="button" class="link" data-open-panel="${kind}" data-key="${esc(rest.join('|'))}">${esc(title)}</button>
+        <span class="sub">${esc(sub)}</span>${status ? `<span class="pill">${status}</span>` : ''}</li>`;
+    })
+    .join('')}</ul>`;
+}
+
+function termBaseHtml(term, t) {
   const g = glossary().find((x) => x.term === term);
   const state = taskState(t, {
     label: `Searching the codebase for ${term}…`,
@@ -660,8 +1143,6 @@ function termDrawerHtml(term, t) {
   });
   const d = t?.data;
   return `
-    ${drawerHead(`<code translate="no">${esc(term)}</code>`)}
-    <div class="drawer-body">
     ${
       g
         ? `<section class="dsec"><div class="md">${md(g.short_definition)}</div>
@@ -711,8 +1192,7 @@ function termDrawerHtml(term, t) {
           : ''
       }
       ${runMeta(t, `data-term-retry="${esc(term)}"`)}`
-    }
-    </div>`;
+    }`;
 }
 
 function selRange(s) {
@@ -732,21 +1212,18 @@ function selCodeHtml(s) {
     .join('')}</tbody></table>`;
 }
 
-function selectionDrawerHtml(sid, s) {
-  if (!s) return `${drawerHead('Your question')}<div class="drawer-body">${taskState(null, { label: '' })}</div>`;
+function selectionBaseHtml(sid, s) {
+  if (!s) return taskState(null, { label: '' });
   const state = taskState(s, {
     label: 'Reading the code around your selection…',
     retry: `<button type="button" data-sel-retry="${sid}">Run again</button>`,
   });
   const d = s.data;
   return `
-    ${drawerHead(`<span translate="no">${esc(s.file.split('/').pop())}</span>, ${selRange(s)}`)}
-    <div class="drawer-body">
     <section class="dsec">
       <p class="path" translate="no">${esc(s.file)}</p>
       ${selCodeHtml(s)}
       <p class="question"><b>You asked:</b> ${esc(s.question || 'Explain these lines.')}</p>
-      ${s.parent ? `<p class="sub">Follow-up to <button type="button" class="link" data-open-sel="${s.parent}">your earlier question</button>.</p>` : ''}
     </section>
     ${
       state ??
@@ -757,21 +1234,9 @@ function selectionDrawerHtml(sid, s) {
         ${linesTable(d.lines)}
       </section>
       <section class="dsec"><h3>Before and after this PR</h3><div class="md">${md(d.before_after)}</div></section>
-      ${
-        d.related?.length
-          ? `<section class="dsec"><h3>Related code</h3><ul class="related">${d.related
-              .map((r) => `<li>${fileChip(r.file, r.line)} ${mdi(r.why)}</li>`)
-              .join('')}</ul></section>`
-          : ''
-      }
-      ${runMeta(s, `data-sel-retry="${sid}"`)}
-      <form class="followup" data-followup="${sid}">
-        <label for="fu-${sid}">Ask a follow-up about these lines</label>
-        <textarea id="fu-${sid}" name="q" rows="2" required></textarea>
-        <div class="actions"><button type="submit" class="primary">Ask</button></div>
-      </form>`
-    }
-    </div>`;
+      ${d.related?.length ? `<section class="dsec"><h3>Related code</h3>${relatedList(d.related)}</section>` : ''}
+      ${runMeta(s, `data-sel-retry="${sid}"`)}`
+    }`;
 }
 
 function linesTable(lines) {
@@ -852,9 +1317,10 @@ async function renderMermaid(el, code) {
 
 function renderFlow() {
   const t = S.review.sections.flow;
+  staleRegion('flow', t);
   const sig = sigOf(t);
   const el = region($app, 'flow', sig, () => {
-    const pending = taskState(t, { label: 'Tracing the flow before and after the change…', retry: retrySection('flow') });
+    const pending = taskState(t, { label: 'Tracing the flow before and after the change…', retry: runSectionBtn('flow') });
     if (pending) return `<section class="page reading">${pending}</section>`;
     const f = t.data;
     const pane = (key, x) => `
@@ -890,7 +1356,8 @@ function renderFlow() {
             : '<p class="empty">The agent found no step that behaves differently.</p>'
         }
       </section>
-      ${f.notes ? `<section class="page reading" aria-labelledby="h-notes"><h2 id="h-notes">Notes</h2><div class="md prose">${md(f.notes)}</div></section>` : ''}`;
+      ${f.notes ? `<section class="page reading" aria-labelledby="h-notes"><h2 id="h-notes">Notes</h2><div class="md prose">${md(f.notes)}</div></section>` : ''}
+      <section class="page reading">${sectionMeta('flow', t)}</section>`;
   });
   if (t.status === 'done' && el.dataset.drawn !== sig) {
     el.dataset.drawn = sig;
@@ -902,11 +1369,47 @@ function renderFlow() {
 
 // ---------- page 3: what changed + diff ----------
 
+// The overview's reading order matched to the diff's files: [{ file, why, focus, path, index }].
+function readingOrder() {
+  const files = S.review.diff.files;
+  const seen = new Set();
+  const out = [];
+  for (const r of S.review.sections.overview?.data?.reading_order ?? []) {
+    const f = files.find((x) => x.path === r.file) ?? files.find((x) => x.path.endsWith(`/${r.file}`) || r.file.endsWith(`/${x.path}`));
+    if (!f || seen.has(f.index)) continue;
+    seen.add(f.index);
+    out.push({ ...r, path: f.path, index: f.index });
+  }
+  return out;
+}
+
+function readingOrderHtml(hid) {
+  const order = readingOrder();
+  if (!order.length) return '';
+  return `<section class="page reading" aria-labelledby="${hid}">
+    <h2 id="${hid}">Review the files in this order</h2>
+    <ol class="read-order">${order
+      .map(
+        (r) => `<li>${jumpChip(r.path)}
+          <span>${mdi(r.why)}</span>${r.focus ? `<p class="focus"><b>Check:</b> ${mdi(r.focus)}</p>` : ''}</li>`,
+      )
+      .join('')}</ol>
+  </section>`;
+}
+
 function renderChanges() {
   const t = S.review.sections.changes;
+  staleRegion('changes', t);
   const sig = sigOf(t);
   const sumEl = region($app, 'changes-summary', sig, () => {
-    const pending = taskState(t, { label: 'Comparing how the code behaved before and after…', retry: retrySection('changes') });
+    if (!t) {
+      return `<section class="page reading" aria-labelledby="h-explain"><div class="cta">
+        <h2 id="h-explain">Explain every change</h2>
+        <p>The agent compares the code before and after this PR: behaviour, example inputs and outputs, risks, and a note with a worked example under each change in the diff below. It runs only when you ask. For a line-by-line walkthrough, use “Explain line by line” on a change.</p>
+        ${runSectionBtn('changes', 'Explain the changes', 'primary')}
+      </div></section>`;
+    }
+    const pending = taskState(t, { label: 'Comparing how the code behaved before and after…', retry: runSectionBtn('changes') });
     if (pending) return `<section class="page reading">${pending}</section>`;
     const c = t.data;
     return `
@@ -934,7 +1437,7 @@ function renderChanges() {
             ${
               k.files?.length
                 ? `<p class="files">${k.files
-                    .map((f) => `<button type="button" class="file-chip" data-file-jump="${esc(f)}" aria-label="Show ${esc(f)} in the diff">${esc(f)}</button>`)
+                    .map((f) => jumpChip(f))
                     .join('')}</p>`
                 : ''
             }
@@ -969,48 +1472,59 @@ function renderChanges() {
                 .join('')}</ul>`
             : '<p class="empty">The agent flagged no risks.</p>'
         }
-      </section>`;
+      </section>
+      <section class="page reading">${sectionMeta('changes', t)}</section>`;
   });
   linkOnce(sumEl);
-  const sels = Object.entries(S.review.selections ?? {}).reverse();
-  region($app, 'questions', sels.map(([k, v]) => `${k}:${v.status}`).join(','), () =>
-    sels.length
-      ? `<section class="page reading" aria-labelledby="h-q"><h2 id="h-q">Your questions</h2>
-        <ul class="qlist">${sels
-          .map(
-            ([sid, s]) => `<li>
-              <button type="button" class="link" data-open-sel="${sid}">${esc(s.question || 'Explain these lines')}</button>
-              <span class="sub" translate="no">${esc(s.file.split('/').pop())}, ${selRange(s)}</span>
-              <span class="pill ${s.status}">${{ done: 'Answered', error: 'Failed', running: 'Working', queued: 'Waiting' }[s.status] ?? 'Waiting'}</span></li>`,
-          )
-          .join('')}</ul></section>`
-      : '',
-  );
+  const ov = sigOf(S.review.sections.overview);
+  linkOnce(region($app, 'order', ov, () => readingOrderHtml('h-order-diff')));
   // Rebuilt once when the changes analysis lands so per-line examples appear under each line.
-  const diffEl = region($app, 'diff', `${S.review.id}|${S.ui.diffMode}|${sig}`, renderDiffTool);
-  fillNotes(diffEl);
+  const src = diffSource('main');
+  const diffEl = region($app, 'diff', `${S.review.id}|${S.ui.diffMode}|${sig}|${ov}|${S.review.meta.headOid}`, () => renderDiffTool(src));
+  fillNotes(diffEl, src);
   if (S.ui.jumpTo) {
     const path = S.ui.jumpTo;
     S.ui.jumpTo = null;
-    jumpToFile(path);
+    jumpToFile(path, src);
   }
 }
 
-function defaultCollapsed() {
-  const set = new Set();
-  for (const f of S.review.diff.files) if (f.generated || f.binary || f.additions + f.deletions > 600) set.add(f.index);
-  return set;
+// A diff the explorer shows: the whole PR (page 3) or only the commits pushed since the
+// last review (page 4). Change notes come from the analysis that read that same diff.
+function diffSource(name) {
+  const r = S.review;
+  if (name === 'since') return { name, diff: r.since.diff, notes: r.since.analysis, main: false };
+  const ct = r.sections.changes;
+  const stale = isStale(ct);
+  return { name, diff: r.diff, notes: stale ? null : ct, stale, main: true };
 }
 
-function renderDiffTool() {
-  const files = S.review.diff.files;
-  S.ui.collapsed ??= defaultCollapsed();
+function collapsedSet(src) {
+  S.ui.collapsed ??= {};
+  S.ui.collapsed[src.name] ??= new Set(
+    src.diff.files.filter((f) => f.generated || f.binary || f.additions + f.deletions > 600).map((f) => f.index),
+  );
+  return S.ui.collapsed[src.name];
+}
+
+function renderDiffTool(src) {
+  // The PR's own diff follows the review order; files it does not mention come last.
+  const rank = new Map(src.main ? readingOrder().map((r, i) => [r.index, i + 1]) : []);
+  const files = src.main ? [...src.diff.files].sort((a, b) => (rank.get(a.index) ?? 1e9) - (rank.get(b.index) ?? 1e9)) : src.diff.files;
+  const collapsed = collapsedSet(src);
+  const hid = `h-diff-${src.name}`;
+  const s = S.review.since;
+  const sub = src.main
+    ? `Select any code to ask about it. Each file starts with a note per change; “Line N” jumps to its code.${
+        src.notes ? '' : ' “Explain the changes” above fills those notes with examples.'
+      }${rank.size ? ' Files are in review order.' : ''}`
+    : `Only what changed between <code>${short(s.fromOid)}</code> and <code>${short(s.toOid)}</code>. Select any text to ask about it.`;
   return `
-    <section class="page wide diff-tool" aria-labelledby="h-diff">
+    <section class="page wide diff-tool" data-src="${src.name}" aria-labelledby="${hid}">
       <div class="diff-head">
         <div>
-          <h2 id="h-diff">Diff</h2>
-          <p class="sub">Select any code to ask about it, or use “Ask about this change” under a change.</p>
+          <h2 id="${hid}">${src.main ? 'Diff' : 'New changes'}</h2>
+          <p class="sub">${sub}</p>
         </div>
         <div class="toolbar" role="group" aria-label="Diff display">
           <div class="seg" role="group" aria-label="Layout">
@@ -1018,69 +1532,56 @@ function renderDiffTool() {
             <button type="button" data-diff-mode="unified" aria-pressed="${S.ui.diffMode === 'unified'}">Inline</button>
           </div>
           <label class="check"><input type="checkbox" data-toggle-notes ${S.ui.showNotes ? 'checked' : ''} /> Change notes</label>
-          <label class="check"><input type="checkbox" data-toggle-lineex ${S.ui.showLineEx ? 'checked' : ''} /> Line examples</label>
           <button type="button" class="quiet" data-collapse-all>Collapse all</button>
           <button type="button" class="quiet" data-expand-all>Expand all</button>
         </div>
       </div>
-      <div class="diff-layout ${S.ui.showNotes ? '' : 'hide-notes'} ${S.ui.showLineEx ? '' : 'hide-lineex'}">
+      <div class="diff-layout ${S.ui.showNotes ? '' : 'hide-notes'}">
         <nav class="filelist" aria-label="Changed files"><ul>${files
           .map(
             (f) => `<li><button type="button" data-file-jump="${esc(f.path)}" title="${esc(f.path)}">
-              <span class="st ${f.status}">${esc(f.status)}</span>
+              ${rank.has(f.index) ? `<span class="ord" aria-label="Review step ${rank.get(f.index)}">${rank.get(f.index)}</span>` : ''}<span class="st ${f.status}">${esc(f.status)}</span>
               <span class="fname" translate="no">${esc(f.path.split('/').pop())}<small>${esc(f.path.split('/').slice(0, -1).join('/'))}</small></span>
               <span class="stat"><span class="add">+${f.additions}</span> <span class="del">−${f.deletions}</span></span></button></li>`,
           )
           .join('')}</ul></nav>
-        <div class="files-col">${files.map(renderFile).join('')}</div>
+        <div class="files-col">${files.map((f) => renderFile(f, src, collapsed.has(f.index))).join('')}</div>
       </div>
     </section>`;
 }
 
-function renderFile(f) {
-  const collapsed = S.ui.collapsed.has(f.index);
+function renderFile(f, src, collapsed) {
   const link = githubLink(f.path);
+  const id = `${src.name}-${f.index}`;
   return `
-    <article class="dfile ${collapsed ? 'collapsed' : ''}" data-file="${f.index}" id="file-${f.index}" aria-labelledby="fh-${f.index}">
+    <article class="dfile ${collapsed ? 'collapsed' : ''}" data-src="${src.name}" data-file="${f.index}" id="file-${id}" aria-labelledby="fh-${id}">
       <div class="dfile-head">
-        <button type="button" class="dfile-toggle" id="fh-${f.index}" data-toggle-file="${f.index}" aria-expanded="${!collapsed}" aria-controls="fb-${f.index}">
+        <button type="button" class="dfile-toggle" id="fh-${id}" data-toggle-file="${f.index}" aria-expanded="${!collapsed}" aria-controls="fb-${id}">
           <span class="chev" aria-hidden="true"></span>
           <span class="st ${f.status}">${esc(f.status)}</span>
           <code translate="no">${f.status === 'renamed' ? `${esc(f.oldPath)} to ` : ''}${esc(f.path)}</code>
-          <span class="stat"><span class="add">+${f.additions}</span> <span class="del">−${f.deletions}</span></span>
-          ${f.generated ? '<span class="badge">Generated</span>' : ''}
         </button>
+        ${copyBtn(f.path, 'file path')}
+        <span class="stat"><span class="add">+${f.additions}</span> <span class="del">−${f.deletions}</span></span>
+        ${f.generated ? '<span class="badge">Generated</span>' : ''}
         ${link ? `<a href="${link}" target="_blank" rel="noreferrer" class="gh">Open on GitHub<span class="sr-only">: ${esc(f.path)}</span></a>` : ''}
       </div>
-      <div class="dfile-body" id="fb-${f.index}">${collapsed ? '' : renderFileBody(f)}</div>
+      <div class="dfile-body" id="fb-${id}">${collapsed ? '' : renderFileBody(f, src)}</div>
     </article>`;
 }
 
-// Per-line "what + example" from the changes analysis, keyed `old:<n>` / `new:<n>`.
-function lineExamples(f) {
-  const map = new Map();
-  for (const b of f.blocks) for (const x of blockNote(b.id)?.lines ?? []) map.set(`${x.side}:${x.line_no}`, x);
-  return map;
-}
-
-const lineExHtml = (x) =>
-  x
-    ? `<div class="lx"><span class="lx-what">${mdi(x.what)}</span>${x.example ? `<span class="lx-eg"><span class="sr-only">Example: </span>${mdi(x.example)}</span>` : ''}</div>`
-    : '';
-
-function renderFileBody(f) {
+function renderFileBody(f, src) {
   if (f.binary) return '<p class="empty pad">Binary file. Nothing to show.</p>';
   if (!f.hunks.length) return '<p class="empty pad">No content changes (rename or mode change only).</p>';
   const lang = langFor(f.path);
   // New and deleted files have only one side, so side-by-side would leave half the width empty.
   const split = S.ui.diffMode === 'split' && f.status !== 'added' && f.status !== 'deleted';
   const cols = split ? 4 : 3;
-  const ex = lineExamples(f);
   const colgroup = split ? '<col class="ln"><col><col class="ln"><col>' : '<col class="ln"><col class="ln"><col>';
   const out = [
+    fileTopHtml(f, src),
     `<table class="diff ${split ? 'split' : 'unified'}"><caption class="sr-only">Changes in ${esc(f.path)}</caption><colgroup>${colgroup}</colgroup><tbody>`,
   ];
-  const noteRow = (b) => `<tr class="note-row"><td colspan="${cols}"><div class="note" data-block="${b}"></div></td></tr>`;
   // `data-k` ("hunk:index") lets a text selection map back to diff lines.
   const code = (x, cls) => `<td class="code ${cls}" data-k="${x.k}">${hl(x.l.s, lang)}</td>`;
   const lnCell = (n, cls, label) => `<td class="ln ${cls}">${n === undefined ? '' : `<span class="sr-only">${label} </span>${n}`}</td>`;
@@ -1116,71 +1617,86 @@ function renderFileBody(f) {
               a ? `${lnCell(a.l.n, 'add', 'added')}${code(a, 'add')}` : '<td class="ln empty"></td><td class="code empty"></td>'
             }</tr>`,
           );
-          const dx = d && ex.get(`old:${d.l.o}`);
-          const ax = a && ex.get(`new:${a.l.n}`);
-          if (dx || ax) out.push(`<tr class="lx-row"><td></td><td class="lxc del">${lineExHtml(dx)}</td><td></td><td class="lxc add">${lineExHtml(ax)}</td></tr>`);
         }
       } else {
         for (const d of dels) {
           out.push(`<tr>${lnCell(d.l.o, 'del', 'removed')}<td class="ln del"></td>${code(d, 'del')}</tr>`);
-          const dx = ex.get(`old:${d.l.o}`);
-          if (dx) out.push(`<tr class="lx-row"><td></td><td></td><td class="lxc del">${lineExHtml(dx)}</td></tr>`);
         }
         for (const a of adds) {
           out.push(`<tr><td class="ln add"></td>${lnCell(a.l.n, 'add', 'added')}${code(a, 'add')}</tr>`);
-          const ax = ex.get(`new:${a.l.n}`);
-          if (ax) out.push(`<tr class="lx-row"><td></td><td></td><td class="lxc add">${lineExHtml(ax)}</td></tr>`);
         }
       }
-      out.push(noteRow(b), '</tbody><tbody>');
+      out.push('</tbody><tbody>');
     }
   });
   out.push('</tbody></table>');
   return out.join('');
 }
 
-function blockNote(id) {
-  return S.review.sections.changes?.data?.block_notes?.find((n) => n.block_id === id);
+// Top of a file in the diff: where it sits in the review order, then one note per change
+// (summary, example, before/after, actions), each linking down to its code.
+function fileTopHtml(f, src) {
+  const order = src.main ? readingOrder() : [];
+  const step = order.findIndex((r) => r.index === f.index);
+  const ord = order[step];
+  if (!ord && !f.blocks.length) return '';
+  return `<div class="file-top">
+    ${ord ? `<div class="file-sum"><p><b>Review step ${step + 1}.</b> ${mdi(ord.why)}</p>${ord.focus ? `<p class="focus"><b>Check:</b> ${mdi(ord.focus)}</p>` : ''}</div>` : ''}
+    ${f.blocks.map((b) => `<div class="note" data-block="${b.id}"></div>`).join('')}
+  </div>`;
+}
+
+function blockNote(id, src) {
+  return src.notes?.status === 'done' ? src.notes.data.block_notes?.find((n) => n.block_id === id) : null;
 }
 
 // Updates each change's note in place; diff rows are not rebuilt by polling.
-function fillNotes(root) {
-  const ct = S.review.sections.changes;
+function fillNotes(root, src) {
   for (const el of root.querySelectorAll('.note[data-block]')) {
     const id = el.dataset.block;
-    const deep = S.review.blocks[id];
-    const sig = `${sigOf(ct)}|${sigOf(deep)}|${termSig}`;
+    const deep = src.main ? S.review.blocks[id] : null;
+    const sig = `${sigOf(src.notes)}|${src.stale}|${sigOf(deep)}|${termSig}`;
     if (el.dataset.sig === sig) continue;
     el.dataset.sig = sig;
-    el.replaceChildren(h(noteHtml(id, ct, deep)));
+    el.replaceChildren(h(noteHtml(id, src, deep)));
     linkTerms(el);
   }
 }
 
 // "file.go line 653": names a change for screen readers and buttons.
-function blockLabel(id) {
-  for (const f of S.review.diff.files) {
+function blockLabel(id, diff = S.review.diff) {
+  for (const f of diff.files) {
     const b = f.blocks.find((x) => x.id === id);
     if (b) return `${f.path.split('/').pop()} line ${b.additions ? b.newStart : b.oldStart}`;
   }
   return id;
 }
 
-function noteHtml(id, ct, deep) {
-  const where = esc(blockLabel(id));
-  const n = ct?.status === 'done' ? blockNote(id) : null;
-  const parts = ['<div class="note-head">'];
-  if (isActive(ct)) parts.push('<p class="sub"><span class="spinner sm" aria-hidden="true"></span> Explaining this change…</p>');
-  else if (n) parts.push(`<p class="note-summary">${mdi(n.summary)}</p>`);
-  else parts.push('<p class="sub">No note for this change.</p>');
-  const deepBtn = !deep
-    ? `<button type="button" class="quiet" data-explain-block="${id}" aria-label="Explain line by line: change at ${where}">Explain line by line</button>`
-    : isActive(deep)
-      ? ''
-      : `<button type="button" class="quiet" data-explain-block="${id}" data-retry="1" aria-label="Explain line by line again: change at ${where}">Explain line by line again</button>`;
-  parts.push(
-    `<div class="note-actions">${deepBtn}<button type="button" class="quiet" data-ask-block="${id}" aria-label="Ask about the change at ${where}">Ask about this change</button></div></div>`,
-  );
+function noteHtml(id, src, deep) {
+  const ct = src.notes;
+  const n = blockNote(id, src);
+  const b = src.diff.files.flatMap((f) => f.blocks).find((x) => x.id === id);
+  const start = b ? (b.additions ? b.newStart : b.oldStart) : '';
+  let head = '';
+  if (isActive(ct)) head = '<span class="sub"><span class="spinner sm" aria-hidden="true"></span> Explaining this change…</span>';
+  else if (n) head = mdi(n.summary);
+  else if (src.stale) head = '<span class="sub">The change notes describe an earlier commit. Re-run this page to explain this version.</span>';
+  else if (ct) head = '<span class="sub">No note for this change.</span>';
+  const parts = [
+    `<div class="note-head"><p class="note-summary"><button type="button" class="link" data-jump-block="${id}" aria-label="Go to the code of the change at line ${start}">Line ${start}</button> ${head}</p>`,
+  ];
+  if (src.main) {
+    const where = esc(blockLabel(id));
+    const deepBtn = !deep
+      ? `<button type="button" class="quiet" data-explain-block="${id}" aria-label="Explain line by line: change at ${where}">Explain line by line</button>`
+      : isActive(deep)
+        ? ''
+        : `<button type="button" class="quiet" data-explain-block="${id}" data-retry="1" aria-label="Explain line by line again: change at ${where}">Explain line by line again</button>`;
+    parts.push(
+      `<div class="note-actions">${deepBtn}<button type="button" class="quiet" data-ask-block="${id}" aria-label="Ask about the change at ${where}">Ask about this change</button></div>`,
+    );
+  }
+  parts.push('</div>');
   if (n?.scenario) parts.push(`<p class="scenario"><b>Example:</b> ${mdi(n.scenario)}</p>`);
   if (n && (n.before || n.after)) {
     parts.push(`<div class="ba-grid tight">
@@ -1212,33 +1728,34 @@ function noteHtml(id, ct, deep) {
   return parts.join('');
 }
 
-function jumpToFile(path) {
-  const f = S.review.diff.files.find((x) => x.path === path || x.path.endsWith(`/${path}`) || x.path.endsWith(path));
+function jumpToFile(path, src) {
+  const f = src.diff.files.find((x) => x.path === path || x.path.endsWith(`/${path}`) || x.path.endsWith(path));
   if (!f) return toast(`${path} is not part of this diff.`, 'error');
-  if (S.ui.collapsed.has(f.index)) toggleFile(f.index);
-  const el = document.getElementById(`file-${f.index}`);
+  if (collapsedSet(src).has(f.index)) toggleFile(f.index, src);
+  const el = document.getElementById(`file-${src.name}-${f.index}`);
   el?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
   el?.querySelector('.dfile-toggle')?.focus({ preventScroll: true });
 }
 
-function toggleFile(index) {
-  const el = document.getElementById(`file-${index}`);
-  const f = S.review.diff.files[index];
+function toggleFile(index, src) {
+  const el = document.getElementById(`file-${src.name}-${index}`);
+  const f = src.diff.files[index];
   const body = el.querySelector('.dfile-body');
-  const open = S.ui.collapsed.has(index);
+  const set = collapsedSet(src);
+  const open = set.has(index);
   if (open) {
-    S.ui.collapsed.delete(index);
-    body.innerHTML = renderFileBody(f);
-    fillNotes(body);
+    set.delete(index);
+    body.innerHTML = renderFileBody(f, src);
+    fillNotes(body, src);
   } else {
-    S.ui.collapsed.add(index);
+    set.add(index);
     body.replaceChildren();
   }
   el.classList.toggle('collapsed', !open);
   el.querySelector('.dfile-toggle').setAttribute('aria-expanded', String(open));
 }
 
-// ---------- select code → ask ----------
+// ---------- select code or text → ask ----------
 
 const $ask = document.createElement('form');
 $ask.className = 'ask-pop';
@@ -1269,14 +1786,66 @@ function selectedDiffLines(point) {
   const range = sel.getRangeAt(0);
   const anc = range.commonAncestorContainer;
   const fileEl = (anc.nodeType === 1 ? anc : anc.parentElement)?.closest('.dfile');
-  if (!fileEl) return null;
+  if (!fileEl || fileEl.dataset.src !== 'main') return null;
   const side = fileEl.querySelector('table.diff')?.dataset.selSide;
   const col = side === 'old' ? 1 : side === 'new' ? 3 : null;
   const keys = [...fileEl.querySelectorAll('td.code[data-k]')]
     .filter((td) => (col === null || td.cellIndex === col) && cellSelected(td, range))
     .map((td) => td.dataset.k);
   if (!keys.length) return null;
-  return { file: S.review.diff.files[Number(fileEl.dataset.file)].path, keys: [...new Set(keys)], rect: { left: point.x, bottom: point.y + 6 } };
+  return { mode: 'code', file: S.review.diff.files[Number(fileEl.dataset.file)].path, keys: [...new Set(keys)], rect: { left: point.x, bottom: point.y + 6 } };
+}
+
+// "page "What changed" › Key changes › Retry on missing document": where a quote came from,
+// so the agent knows which explanation the reviewer is reading.
+function describeWhere(el, inPanel) {
+  const parts = [
+    inPanel
+      ? `side panel "${$drawer.querySelector('#drawer-title')?.textContent.trim()}"`
+      : `page "${PAGES.find((p) => p.id === S.route.page)?.label.replace(/^\d+\.\s*/, '')}"`,
+  ];
+  const sec = el.closest('section[aria-labelledby]');
+  const heading = sec && document.getElementById(sec.getAttribute('aria-labelledby'));
+  if (heading && !inPanel) parts.push(heading.textContent.trim());
+  const item =
+    el.closest('details.prereq')?.querySelector('summary') ??
+    el.closest('.term-card')?.querySelector('h4') ??
+    el.closest('.kchange')?.querySelector('h3') ??
+    el.closest('.flow-pane')?.querySelector('h2') ??
+    el.closest('.dsec')?.querySelector('h3');
+  if (item) parts.push(item.textContent.trim());
+  const note = el.closest('.note[data-block]');
+  if (note) {
+    const since = note.closest('[data-src]')?.dataset.src === 'since';
+    parts.push(`note on the change at ${blockLabel(note.dataset.block, since ? S.review.since.diff : S.review.diff)}`);
+  }
+  return parts.join(' › ');
+}
+
+// Any other selected text on a page or in the panel. Text in the panel goes into that
+// panel's conversation; text on a page starts a new one.
+function selectedText(point) {
+  const sel = getSelection();
+  if (!sel?.rangeCount || sel.isCollapsed) return null;
+  const quote = sel.toString().replace(/[ \t]+\n/g, '\n').trim();
+  if (quote.length < 2) return null;
+  const anc = sel.getRangeAt(0).commonAncestorContainer;
+  const el = anc.nodeType === 1 ? anc : anc.parentElement;
+  if (!el || el.closest('textarea, input, .chat-form')) return null;
+  const inPanel = !!el.closest('#drawer .drawer-body');
+  if (!inPanel && !el.closest('#app')) return null;
+  const dr = S.ui.drawer;
+  const block = el.closest('p, li, td, th, blockquote, pre, summary, .md, .example, .ba, .note') ?? el;
+  return {
+    mode: 'text',
+    quote: quote.slice(0, 4000),
+    where: describeWhere(el, inPanel),
+    surrounding: block.textContent.replace(/\s+/g, ' ').trim().slice(0, 1500),
+    thread: inPanel && dr && dr.kind !== 'list' ? threadKey(dr) : '',
+    // Text selected in the panel is replied to in that panel's composer instead.
+    reply: inPanel && !!$drawer.querySelector('form.chat-form'),
+    rect: { left: point.x, bottom: point.y + 6 },
+  };
 }
 
 // Lines of one change block, for asking without a mouse selection.
@@ -1285,16 +1854,18 @@ function blockLines(blockId) {
     if (!f.blocks.some((b) => b.id === blockId)) continue;
     const keys = [];
     f.hunks.forEach((hk, hi) => hk.lines.forEach((l, i) => l.b === blockId && keys.push(`${hi}:${i}`)));
-    return { file: f.path, keys };
+    return { mode: 'code', file: f.path, keys };
   }
   return null;
 }
 
 function showAsk(s, { focus = false, returnFocus = null } = {}) {
   pendingSel = { ...s, returnFocus };
-  const n = s.keys.length;
+  const title =
+    s.mode === 'code' ? `Ask about ${plural(s.keys.length, 'line')}` : s.thread ? 'Ask about this in the conversation' : 'Ask about this text';
   $ask.innerHTML = `
-    <p id="ask-title" class="ask-title">Ask about ${plural(n, 'line')}</p>
+    <p id="ask-title" class="ask-title">${title}</p>
+    ${s.mode === 'text' ? `<blockquote class="quote ask-quote"><p>${esc(clip(s.quote, 240))}</p></blockquote>` : ''}
     <label for="ask-q">Your question <span class="sub">(optional)</span></label>
     <textarea id="ask-q" name="q" rows="2"></textarea>
     <p class="hint">Leave it empty to get a plain explanation. Press ⌘ Enter to send.</p>
@@ -1308,6 +1879,7 @@ function showAsk(s, { focus = false, returnFocus = null } = {}) {
 }
 
 function hideAsk({ restoreFocus = false } = {}) {
+  hideReply();
   if ($ask.hidden) return;
   const target = pendingSel?.returnFocus;
   $ask.hidden = true;
@@ -1315,20 +1887,72 @@ function hideAsk({ restoreFocus = false } = {}) {
   if (restoreFocus) target?.focus();
 }
 
+// Text selected inside the panel: one "Reply" button that quotes it in the panel's composer.
+const $reply = Object.assign(document.createElement('button'), { type: 'button', className: 'reply-pop', textContent: 'Reply' });
+$reply.hidden = true;
+document.body.append($reply);
+let pendingReply = null;
+
+function showReply(s) {
+  hideAsk();
+  pendingReply = s;
+  $reply.style.top = `${s.rect.bottom + scrollY + 4}px`;
+  $reply.style.left = `${Math.min(Math.max(8, s.rect.left + scrollX), scrollX + document.documentElement.clientWidth - 90)}px`;
+  $reply.hidden = false;
+}
+
+function hideReply() {
+  $reply.hidden = true;
+  pendingReply = null;
+}
+
+$reply.addEventListener('click', () => {
+  const s = pendingReply;
+  const form = $drawer.querySelector('form.chat-form');
+  hideReply();
+  if (!s || !form) return;
+  setReplyQuote(form, s);
+  getSelection().removeAllRanges();
+  form.q.focus();
+});
+
+// The quote a composer message replies to, shown above its text box until sent or removed.
+function setReplyQuote(form, s) {
+  form.replyQuote = s && { quote: s.quote, where: s.where, surrounding: s.surrounding };
+  form.q.required = !s;
+  form.querySelector('.reply-quote')?.remove();
+  if (!s) return;
+  form.querySelector('label').after(
+    h(`<div class="reply-quote"><blockquote class="quote"><p>${esc(clip(s.quote, 400))}</p></blockquote>
+      <button type="button" class="quiet" data-reply-clear aria-label="Remove the quoted text">Remove</button></div>`),
+  );
+}
+
 $ask.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   if (!pendingSel) return;
-  const { file, keys } = pendingSel;
+  const s = pendingSel;
   const question = $ask.q.value;
   const btn = $ask.querySelector('button[type="submit"]');
   btn.disabled = true;
   btn.textContent = 'Sending…';
   try {
-    const { id } = await api(`/reviews/${S.review.id}/selections`, { method: 'POST', body: { file, keys, question } });
+    let view;
+    if (s.mode === 'code') {
+      const { id } = await api(`/reviews/${S.review.id}/selections`, { method: 'POST', body: { file: s.file, keys: s.keys, question } });
+      view = { kind: 'sel', key: id };
+    } else {
+      const { thread } = await api(`/reviews/${S.review.id}/chats`, {
+        method: 'POST',
+        body: { thread: s.thread, question, quote: s.quote, where: s.where, surrounding: s.surrounding },
+      });
+      view = viewForThread(thread);
+      S.ui.scrollThread = true;
+    }
     hideAsk();
     getSelection().removeAllRanges();
     await refresh();
-    openSelection(id);
+    openPanel(view, { opener: s.returnFocus ?? $app });
   } catch (e) {
     toast(e.message, 'error');
     btn.disabled = false;
@@ -1336,9 +1960,19 @@ $ask.addEventListener('submit', async (ev) => {
   }
 });
 
+function askAboutSelection(point) {
+  if (S.route.view !== 'review' || S.review?.status !== 'ready') return hideAsk();
+  const s = (S.route.page === 'changes' && selectedDiffLines(point)) || selectedText(point);
+  if (s?.reply) showReply(s);
+  else if (s) showAsk(s);
+  else hideAsk();
+}
+
 // Side-by-side diffs: a drag is locked to the column it starts in. Without this the
 // browser selects table rows left to right, pulling in the other side's lines.
+let downOnControl = false;
 document.addEventListener('mousedown', (ev) => {
+  downOnControl = !!ev.target.closest('button, a, input, textarea, select, label, summary, .ask-pop');
   if (ev.target.closest('.ask-pop')) return;
   for (const t of document.querySelectorAll('table.diff[data-sel-side]')) delete t.dataset.selSide;
   const td = ev.target.closest('table.diff.split td');
@@ -1346,14 +1980,19 @@ document.addEventListener('mousedown', (ev) => {
 });
 
 document.addEventListener('mouseup', (ev) => {
-  if (ev.target.closest('.ask-pop, dialog, button, a, input, textarea, select, label')) return;
+  if (downOnControl || ev.target.closest('.ask-pop')) return;
   const point = { x: ev.clientX, y: ev.clientY };
   // The selection is final only after this mouseup has been processed.
-  setTimeout(() => {
-    const s = S.route.page === 'changes' && S.review?.status === 'ready' ? selectedDiffLines(point) : null;
-    if (s) showAsk(s);
-    else hideAsk();
-  });
+  setTimeout(() => askAboutSelection(point));
+});
+
+// Keyboard selection (Shift + arrows): offer the same ask box at the end of the selection.
+document.addEventListener('keyup', (ev) => {
+  if (!ev.shiftKey || ev.key === 'Shift' || ev.target.closest('input, textarea, select, .ask-pop')) return;
+  const sel = getSelection();
+  if (!sel?.rangeCount || sel.isCollapsed) return;
+  const r = sel.getRangeAt(0).getBoundingClientRect();
+  askAboutSelection({ x: r.left, y: r.bottom });
 });
 
 // ---------- events ----------
@@ -1368,16 +2007,53 @@ async function act(fn) {
 
 document.addEventListener('click', (ev) => {
   const t = ev.target.closest(
-    'button[data-term],[data-term-retry],[data-close-drawer],[data-retry-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-sel],[data-sel-retry],[data-ask-close],[data-reload-home]',
+    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear]',
   );
   if (!t) return;
   const d = t.dataset;
   const id = S.review?.id;
+  if (d.copy !== undefined) return copyText(d.copy, t);
+  if (d.replyClear !== undefined) {
+    const form = t.closest('form.chat-form');
+    setReplyQuote(form, null);
+    return form.q.focus();
+  }
+  if (d.copyPre !== undefined) return copyText(t.parentElement.querySelector('pre').textContent, t);
   if (d.term !== undefined) return S.review?.status === 'ready' && openTerm(d.term);
   if (d.closeDrawer !== undefined) return closeDrawer();
   if (d.askClose !== undefined) return hideAsk({ restoreFocus: true });
   if (d.reloadHome !== undefined) return renderHome();
-  if (d.openSel) return openSelection(d.openSel);
+  if (d.checkUpdates !== undefined) return checkForUpdates();
+  if (d.dismissUpdate) {
+    S.ui.updateErrorSeen = Number(d.dismissUpdate);
+    return renderUpdateBar();
+  }
+  if (d.updateReview !== undefined) {
+    t.disabled = true;
+    S.ui.updateRequested = true;
+    return act(async () => {
+      await api(`/reviews/${id}/update`, { method: 'POST', body: {} });
+      await refresh();
+    });
+  }
+  if (d.sinceRetry !== undefined) {
+    t.disabled = true;
+    return act(async () => {
+      await api(`/reviews/${id}/since/retry`, { method: 'POST', body: {} });
+      await refresh();
+    });
+  }
+  if (d.openPanel) {
+    if (d.openPanel === 'list' && S.ui.drawer?.kind === 'list' && t.classList.contains('chat-toggle')) return closeDrawer();
+    if (d.openPanel === 'term') return openTerm(d.key);
+    return openPanel(d.openPanel === 'list' ? { kind: 'list' } : { kind: d.openPanel, key: d.key });
+  }
+  if (d.chatRetry) {
+    return act(async () => {
+      await api(`/reviews/${id}/chats/${encodeURIComponent(d.chatRetry)}/retry`, { method: 'POST', body: {} });
+      await refresh();
+    });
+  }
   if (d.termRetry !== undefined) {
     return act(async () => {
       await api(`/reviews/${id}/terms`, { method: 'POST', body: { term: d.termRetry, retry: true } });
@@ -1390,10 +2066,10 @@ document.addEventListener('click', (ev) => {
       await refresh();
     });
   }
-  if (d.retrySection) {
+  if (d.runSection) {
     t.disabled = true;
     return act(async () => {
-      await api(`/reviews/${id}/sections/${d.retrySection}/retry`, { method: 'POST', body: {} });
+      await api(`/reviews/${id}/sections/${d.runSection}/run`, { method: 'POST', body: {} });
       await refresh();
     });
   }
@@ -1409,21 +2085,29 @@ document.addEventListener('click', (ev) => {
     if (s) showAsk({ ...s, rect: t.getBoundingClientRect() }, { focus: true, returnFocus: t });
     return;
   }
+  if (d.jumpBlock) {
+    const block = t.closest('.dfile')?.querySelector(`tbody.blk[data-blk="${CSS.escape(d.jumpBlock)}"]`);
+    block?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+    return;
+  }
   if (d.fileJump) {
+    const inTool = t.closest('[data-src]')?.dataset.src;
+    if (inTool) return jumpToFile(d.fileJump, diffSource(inTool));
     if (S.route.page !== 'changes') {
       S.ui.jumpTo = d.fileJump;
       location.hash = `#/r/${id}/changes`;
-    } else jumpToFile(d.fileJump);
+    } else jumpToFile(d.fileJump, diffSource('main'));
     return;
   }
-  if (d.toggleFile !== undefined) return toggleFile(Number(d.toggleFile));
+  if (d.toggleFile !== undefined) return toggleFile(Number(d.toggleFile), diffSource(t.closest('[data-src]').dataset.src));
   if (d.diffMode) {
     S.ui.diffMode = d.diffMode;
     return renderReview();
   }
   if (d.collapseAll !== undefined || d.expandAll !== undefined) {
-    S.ui.collapsed = d.collapseAll !== undefined ? new Set(S.review.diff.files.map((f) => f.index)) : new Set();
-    $app.querySelector('[data-region="diff"]').dataset.sig = '';
+    const src = diffSource(t.closest('[data-src]').dataset.src);
+    S.ui.collapsed[src.name] = d.collapseAll !== undefined ? new Set(src.diff.files.map((f) => f.index)) : new Set();
+    for (const el of $app.querySelectorAll('[data-region="diff"], [data-region="since-diff"]')) el.dataset.sig = '';
     return renderReview();
   }
   if (d.expand !== undefined) {
@@ -1449,44 +2133,53 @@ document.addEventListener('change', (ev) => {
     S.ui.showNotes = ev.target.checked;
     document.querySelector('.diff-layout')?.classList.toggle('hide-notes', !S.ui.showNotes);
   }
-  if (ev.target.matches('[data-toggle-lineex]')) {
-    S.ui.showLineEx = ev.target.checked;
-    document.querySelector('.diff-layout')?.classList.toggle('hide-lineex', !S.ui.showLineEx);
-  }
 });
 
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && !$ask.hidden) {
-    ev.preventDefault();
-    hideAsk({ restoreFocus: true });
+  if (ev.key === 'Escape') {
+    if (!$reply.hidden) {
+      ev.preventDefault();
+      hideReply();
+    } else if (!$ask.hidden) {
+      ev.preventDefault();
+      hideAsk({ restoreFocus: true });
+    } else if ($drawer.open) {
+      ev.preventDefault();
+      closeDrawer();
+    }
   }
   if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
-    ev.target.closest('form.ask-pop, form.followup')?.requestSubmit();
+    ev.target.closest('form.ask-pop, form.chat-form')?.requestSubmit();
   }
 });
 
 document.addEventListener('submit', async (ev) => {
-  const form = ev.target.closest('form.followup');
+  const form = ev.target.closest('form.chat-form');
   if (!form) return;
   ev.preventDefault();
-  const sid = form.dataset.followup;
-  const parent = S.review.selections[sid];
   const question = form.q.value.trim();
-  if (!question) return form.q.focus();
+  const quoted = form.replyQuote;
+  if (!question && !quoted) return form.q.focus();
   const btn = form.querySelector('button[type="submit"]');
   btn.disabled = true;
-  btn.textContent = 'Asking…';
+  btn.dataset.sending = '1';
+  btn.textContent = 'Sending…';
   try {
-    const { id } = await api(`/reviews/${S.review.id}/selections`, {
+    const { thread } = await api(`/reviews/${S.review.id}/chats`, {
       method: 'POST',
-      body: { file: parent.file, keys: parent.lines.map((l) => l.k), question, parent: sid },
+      body: { thread: form.dataset.thread || undefined, question, ...quoted },
     });
+    form.q.value = '';
+    setReplyQuote(form, null);
+    S.ui.scrollThread = true;
     await refresh();
-    openSelection(id);
+    if (!form.dataset.thread) openPanel(viewForThread(thread), { focus: false });
   } catch (e) {
     toast(e.message, 'error');
-    btn.disabled = false;
-    btn.textContent = 'Ask';
+  } finally {
+    delete btn.dataset.sending;
+    btn.textContent = 'Send';
+    renderDrawer();
   }
 });
 
