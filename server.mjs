@@ -24,7 +24,7 @@ import {
   termTask,
 } from './lib/prompts.mjs';
 import { skillCatalog } from './lib/skills.mjs';
-import { advanceWorkspace, fetchPrHead, removeWorkspace, resolveSource } from './lib/source.mjs';
+import { advanceWorkspace, fetchPrHead, removeWorkspace, resolveSource, restoreWorktree } from './lib/source.mjs';
 import { run } from './lib/proc.mjs';
 import { installedEngines } from './lib/env.mjs';
 import { buildExport, exportName } from './lib/export.mjs';
@@ -120,6 +120,7 @@ async function loadAll() {
       for (const t of Object.values(r.chats ?? {})) t.messages.forEach(interrupted);
       interrupted(r.since?.analysis);
       interrupted(r.update);
+      interrupted(r.restore);
       if (r.status === 'preparing') {
         r.status = 'error';
         r.error = 'The server restarted while the PR was loading. Start a new review.';
@@ -337,6 +338,35 @@ async function updateReview(review) {
   } finally {
     save(review);
   }
+}
+
+// Brings a deleted review back: a new checkout of the reviewed commit for PR reviews; a
+// pasted diff's local repo is simply checked again.
+async function restoreReview(review) {
+  review.restore = { status: 'running', startedAt: Date.now() };
+  save(review);
+  try {
+    const ws = review.workspace;
+    if (ws?.kind === 'worktree') {
+      review.workspace = await restoreWorktree({
+        meta: review.meta,
+        workspace: ws,
+        reposRoot: settings.reposRoot,
+        home: HOME,
+        id: review.id,
+        log: (m) => log(review, m),
+      });
+    } else if (ws) {
+      ws.missing = !existsSync(ws.path);
+    }
+    delete review.deletedAt;
+    diskCache.delete(review.id);
+    review.restore = { status: 'done', finishedAt: Date.now() };
+    log(review, 'Restored.');
+  } catch (e) {
+    review.restore = { status: 'error', error: e.message, finishedAt: Date.now() };
+  }
+  save(review);
 }
 
 function newId() {
@@ -602,6 +632,15 @@ async function route(req, res) {
     diskCache.delete(review.id);
     save(review);
     return send(res, 200, { ok: true });
+  }
+
+  // POST /api/reviews/:id/restore: un-deletes a review. Re-creates its checkout at the
+  // reviewed commit first; the review stays deleted if that fails. omp sessions rebuild on
+  // the next run, and conversations replay their stored history until then.
+  if (sub === 'restore' && method === 'POST') {
+    if (!review.deletedAt || isBusy(review.restore)) return send(res, 200, { ok: true });
+    restoreReview(review);
+    return send(res, 202, { ok: true });
   }
 
   // POST /api/reviews/:id/sections/:name/run: runs (or re-runs) one page analysis.

@@ -364,7 +364,7 @@ function anyActive(r) {
   if (!r || r.status === 'preparing') return true;
   if ([r.sections, r.terms, r.blocks, r.selections].some((g) => Object.values(g ?? {}).some(isActive))) return true;
   if (Object.values(r.chats ?? {}).some((t) => t.messages.some(isActive))) return true;
-  return isActive(r.update) || isActive(r.since?.analysis);
+  return isActive(r.update) || isActive(r.since?.analysis) || isActive(r.restore);
 }
 
 async function poll() {
@@ -538,7 +538,8 @@ function recentReviewsHtml(list) {
     </div>
     ${
       r.deletedAt
-        ? '<span class="pill">Deleted</span>'
+        ? `<span class="pill">Deleted</span>
+    <button type="button" class="quiet" data-restore-review="${esc(r.id)}" aria-label="Restore review: ${esc(r.title)}">Restore</button>`
         : `<span class="pill ${r.status}">${{ preparing: 'Loading', ready: 'Ready', error: 'Failed' }[r.status] ?? r.status}</span>
     <button type="button" class="quiet danger" data-delete-review="${r.id}" aria-label="Delete review: ${esc(r.title)}">Delete</button>`
     }
@@ -648,7 +649,18 @@ function renderTabs() {
 
 function renderReview() {
   const r = S.review;
+  const ro = String(readOnly());
   document.body.classList.toggle('read-only', readOnly());
+  // Restored (or deleted) while open: pages and the panel were drawn for the other mode.
+  if (document.body.dataset.ro !== ro) {
+    document.body.dataset.ro = ro;
+    delete $app.dataset.page;
+    delete $drawer.dataset.view;
+  }
+  if (S.ui.restoring === r.id && !isActive(r.restore)) {
+    S.ui.restoring = null;
+    if (r.restore?.status === 'done') toast('Restored. The agent can run on this review again.');
+  }
   refreshTermRe();
   renderHeader();
   renderUpdateBar();
@@ -721,7 +733,14 @@ function renderUpdateBar() {
   if (EXPORT && S.route.view === 'review') {
     html = `<p><b>Exported ${esc(dateTimeFmt.format(EXPORT.exportedAt))}</b> from PR Review Agent ${esc(EXPORT.version)}. A read-only copy: it shows what had been explained when it was exported.</p>`;
   } else if (r?.deletedAt && S.route.view === 'review') {
-    html = `<p><b>Deleted ${esc(dateTimeFmt.format(r.deletedAt))}.</b> This review is read-only: its checked-out code was removed, so the agent can't run. Start a new review of the PR to continue.</p>`;
+    const rs = r.restore;
+    html = isActive(rs)
+      ? '<span class="spinner sm" aria-hidden="true"></span><p>Restoring: checking out the reviewed commit again…</p>'
+      : `<p><b>Deleted ${esc(dateTimeFmt.format(r.deletedAt))}.</b> Read-only: its checkout of the code was removed, so the agent can't run.${
+          rs?.status === 'error'
+            ? ` <b>Restore failed:</b> ${esc(rs.error)}`
+            : ' Restore checks out the reviewed commit again (this takes disk space again) and makes the review editable.'
+        }</p><button type="button" data-restore-review="${esc(r.id)}">${rs?.status === 'error' ? 'Try again' : 'Restore'}</button>`;
   } else if (r?.status === 'ready' && S.route.view === 'review') {
     const u = r.update;
     if (u?.status === 'running') {
@@ -2106,7 +2125,7 @@ async function act(fn) {
 
 document.addEventListener('click', (ev) => {
   const t = ev.target.closest(
-    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear],[data-save-root]',
+    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear],[data-save-root],[data-restore-review]',
   );
   if (!t) return;
   const d = t.dataset;
@@ -2227,6 +2246,17 @@ document.addEventListener('click', (ev) => {
     t.setAttribute('aria-pressed', String(wide));
     t.textContent = wide ? 'Show narrower' : 'Show wider';
     return;
+  }
+  if (d.restoreReview) {
+    const rid = d.restoreReview;
+    t.disabled = true;
+    return act(async () => {
+      await api(`/reviews/${rid}/restore`, { method: 'POST', body: {} });
+      S.ui.restoring = rid;
+      // The review page shows the progress and the result.
+      if (S.route.view === 'review' && S.route.id === rid) await refresh();
+      else location.hash = `#/r/${rid}/concepts`;
+    });
   }
   if (d.deleteReview) {
     const rid = d.deleteReview;
