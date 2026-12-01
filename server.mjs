@@ -2,7 +2,7 @@
 // PR Review Agent: local web UI that explains a pull request using a headless
 // coding agent (omp or Claude Code) running read-only against the PR checkout.
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -25,6 +25,10 @@ import {
 } from './lib/prompts.mjs';
 import { skillCatalog } from './lib/skills.mjs';
 import { advanceWorkspace, fetchPrHead, removeWorkspace, resolveSource } from './lib/source.mjs';
+import { installedEngines } from './lib/env.mjs';
+import { buildExport, exportName } from './lib/export.mjs';
+import { loadSettings, saveSettings } from './lib/settings.mjs';
+import { checkForUpdate } from './lib/update.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(ROOT, 'public');
@@ -34,10 +38,19 @@ const REVIEWS = join(HOME, 'reviews');
 const SESSIONS = join(HOME, 'sessions');
 // Append-only log of every agent run and what it cost; never rewritten or pruned.
 const SPEND_LOG = join(HOME, 'spend.jsonl');
-const PORT = Number(process.env.PORT || 4477);
-const DEFAULT_ENGINE = process.env.PR_REVIEW_ENGINE || 'omp';
-// Local clones under this folder are reused automatically when no repo path is given.
-const REPOS_ROOT = process.env.PR_REVIEW_REPOS_ROOT || join(homedir(), 'Desktop', 'repos');
+const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+// An explicitly chosen port must be free; otherwise the first free one from 4477 is used.
+const PORT_EXPLICIT = !!process.env.PORT;
+let port = Number(process.env.PORT || 4477);
+// Repositories folder (local clones are reused from it) and preferred agent.
+const settings = await loadSettings(HOME);
+let update = null;
+
+// The agent new reviews use: the preferred one if installed, else the first installed.
+function defaultEngine() {
+  const installed = installedEngines();
+  return installed.includes(settings.engine) ? settings.engine : (installed[0] ?? '');
+}
 const MAX_BODY = 20 * 1024 * 1024;
 
 // Page analyses. `auto` ones run when a review starts; the rest run when the reviewer asks.
@@ -307,7 +320,10 @@ const MODEL_RE = /^[\w.:/@-]{1,100}$/;
 
 function createReview({ input, repoPath, engine, model }) {
   if (typeof input !== 'string' || !input.trim()) throw httpError(400, 'Paste a PR link, owner/repo#number, or a diff.');
-  if (engine && !ENGINES.includes(engine)) throw httpError(400, `Agent must be one of: ${ENGINES.join(', ')}.`);
+  const chosen = engine || defaultEngine();
+  if (!chosen) throw httpError(400, 'No agent is installed. Install omp or Claude Code, then run: pr-review doctor');
+  if (!ENGINES.includes(chosen)) throw httpError(400, `Agent must be one of: ${ENGINES.join(', ')}.`);
+  if (!installedEngines().includes(chosen)) throw httpError(400, `${chosen} is not installed or not on PATH. Run: pr-review doctor`);
   const m = typeof model === 'string' ? model.trim() : '';
   if (m && (!MODEL_RE.test(m) || m.startsWith('-'))) throw httpError(400, 'Model names use letters, digits and . : / @ - _ only.');
   const review = {
@@ -315,7 +331,7 @@ function createReview({ input, repoPath, engine, model }) {
     rev: 0,
     createdAt: Date.now(),
     updatedAt: Date.now(),
-    input: { source: input.trim(), repoPath: typeof repoPath === 'string' ? repoPath.trim() : '', engine: engine || DEFAULT_ENGINE, model: m },
+    input: { source: input.trim(), repoPath: typeof repoPath === 'string' ? repoPath.trim() : '', engine: chosen, model: m },
     status: 'preparing',
     error: null,
     log: [],
@@ -339,7 +355,7 @@ function createReview({ input, repoPath, engine, model }) {
       const { meta, diffText, workspace } = await resolveSource({
         input: review.input.source,
         repoPath: review.input.repoPath,
-        reposRoot: REPOS_ROOT,
+        reposRoot: settings.reposRoot,
         home: HOME,
         id: review.id,
         log: (msg) => log(review, msg),
@@ -411,14 +427,26 @@ async function readBody(req) {
 
 // Only this machine's browser may talk to the server: the Host check blocks DNS
 // rebinding, the Origin check blocks other sites posting to localhost.
-const ALLOWED_HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`, `[::1]:${PORT}`]);
+const allowedHosts = () => new Set([`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]);
 function checkOrigin(req) {
-  if (!ALLOWED_HOSTS.has(req.headers.host ?? '')) throw httpError(403, 'Unknown host.');
+  const hosts = allowedHosts();
+  if (!hosts.has(req.headers.host ?? '')) throw httpError(403, 'Unknown host.');
   const origin = req.headers.origin;
-  if (req.method !== 'GET' && origin && !ALLOWED_HOSTS.has(origin.replace(/^https?:\/\//, ''))) {
+  if (req.method !== 'GET' && origin && !hosts.has(origin.replace(/^https?:\/\//, ''))) {
     throw httpError(403, 'Cross-site requests are not allowed.');
   }
 }
+
+const configBody = () => ({
+  engines: installedEngines(),
+  allEngines: ENGINES,
+  defaultEngine: defaultEngine(),
+  home: HOME,
+  reposRoot: settings.reposRoot,
+  reposRootSource: settings.reposRootSource,
+  version: PKG.version,
+  update,
+});
 
 function getReview(id) {
   const r = reviews.get(id);
@@ -474,8 +502,17 @@ async function route(req, res) {
   const [, resource, id, sub, arg, action] = parts;
   const method = req.method;
 
-  if (resource === 'config' && method === 'GET') {
-    return send(res, 200, { engines: ENGINES, defaultEngine: DEFAULT_ENGINE, home: HOME, reposRoot: REPOS_ROOT });
+  if (resource === 'config' && method === 'GET') return send(res, 200, configBody());
+  // POST /api/config {reposRoot}: saved to <home>/config.json for this and later runs.
+  if (resource === 'config' && method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const saved = await saveSettings(HOME, { reposRoot: body.reposRoot });
+      Object.assign(settings, { reposRoot: saved.reposRoot, reposRootSource: 'saved' });
+    } catch (e) {
+      throw httpError(400, e.message);
+    }
+    return send(res, 200, configBody());
   }
   if (resource !== 'reviews') throw httpError(404, 'Unknown endpoint.');
 
@@ -508,6 +545,15 @@ async function route(req, res) {
     const since = Number(url.searchParams.get('since'));
     if (since && since === review.rev) return send(res, 200, { rev: review.rev, unchanged: true });
     return send(res, 200, review);
+  }
+  // GET /api/reviews/:id/export: the review as one self-contained, read-only HTML file.
+  if (sub === 'export' && method === 'GET') {
+    if (review.status !== 'ready') throw httpError(409, 'Only a loaded review can be exported.');
+    const html = await buildExport({ publicDir: PUBLIC, review, version: PKG.version });
+    return send(res, 200, Buffer.from(html), {
+      'content-type': 'text/html; charset=utf-8',
+      'content-disposition': `attachment; filename="${exportName(review)}"`,
+    });
   }
   // DELETE /api/reviews/:id: stops its agents and frees its disk (checkout, sessions). The
   // review itself stays, read-only, with its pages, chats and cost history.
@@ -691,12 +737,29 @@ const server = createServer((req, res) => {
     if (!res.headersSent) send(res, e.status ?? 500, { error: e.status ? e.message : 'Internal error. See the server log.' });
   });
 });
-server.on('error', (e) => {
-  console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is in use. Set PORT to another port.` : e.message);
-  process.exit(1);
-});
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`PR Review Agent → http://localhost:${PORT}  (data: ${HOME}, repos: ${REPOS_ROOT}, engine: ${DEFAULT_ENGINE})`);
+
+// Resolves with the URL once the server is listening (used by `pr-review` to open the browser).
+export const ready = new Promise((resolve) => {
+  server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE' && !PORT_EXPLICIT && port < 4477 + 20) {
+      port++;
+      return server.listen(port, '127.0.0.1');
+    }
+    console.error(e.code === 'EADDRINUSE' ? `Port ${port} is in use. Choose another with --port.` : e.message);
+    process.exit(1);
+  });
+  server.on('listening', () => {
+    const url = `http://localhost:${port}`;
+    const engine = defaultEngine();
+    console.log(`PR Review Agent ${PKG.version} → ${url}`);
+    console.log(`  agent: ${engine || 'none installed (run: pr-review doctor)'}, repositories: ${settings.reposRoot}, data: ${HOME}`);
+    checkForUpdate({ home: HOME, current: PKG.version, repoUrl: PKG.repository?.url }).then((u) => {
+      update = u;
+      if (u?.newer) console.log(`  update available: ${u.current} → ${u.latest}. Run: ${u.install}`);
+    });
+    resolve(url);
+  });
+  server.listen(port, '127.0.0.1');
 });
 
 // Kill running agents and write pending state before exiting.

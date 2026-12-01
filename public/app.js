@@ -41,6 +41,14 @@ const $drawer = document.getElementById('drawer');
 const $toasts = document.getElementById('toasts');
 const $update = document.getElementById('update-bar');
 
+// An exported review (one HTML file) carries its own data and has no server behind it.
+const EXPORT = (() => {
+  const el = document.getElementById('pr-review-export');
+  return el ? JSON.parse(el.textContent) : null;
+})();
+// Deleted and exported reviews can be read but run nothing.
+const readOnly = () => !!(EXPORT || S.review?.deletedAt);
+
 // ---------- utils ----------
 
 const esc = (s) =>
@@ -88,6 +96,7 @@ class ApiError extends Error {
 }
 
 async function api(path, opts = {}) {
+  if (EXPORT) return exportApi(path, opts);
   let res;
   try {
     res = await fetch(`/api${path}`, {
@@ -101,6 +110,17 @@ async function api(path, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(data.error || `The server answered ${res.status}.`, res.status);
   return data;
+}
+
+// The few reads an exported review needs; anything else is refused.
+function exportApi(path, opts) {
+  const r = EXPORT.review;
+  const [p, query] = path.split('?');
+  if ((opts.method ?? 'GET') === 'GET') {
+    if (p === '/config') return { engines: [], allEngines: [], defaultEngine: '', reposRoot: '', version: EXPORT.version };
+    if (p === `/reviews/${r.id}`) return Number(new URLSearchParams(query).get('since')) === r.rev ? { rev: r.rev, unchanged: true } : r;
+  }
+  throw new ApiError('This is an exported copy of a review. It is read-only.', 405);
 }
 
 function toast(message, kind = 'info') {
@@ -129,6 +149,7 @@ function taskState(task, { label, retry = '' }) {
   if (!task || task.status === 'pending') {
     return `<div class="state" role="status"><span class="spinner" aria-hidden="true"></span><p>Waiting for the pull request to load…</p></div>`;
   }
+  if (EXPORT && isActive(task)) return '<div class="state" role="status"><p>Still running when this review was exported.</p></div>';
   if (task.status === 'queued') {
     return `<div class="state" role="status"><span class="spinner" aria-hidden="true"></span><p>Waiting for a free agent. Other explanations are running.</p>
       <span class="timer" data-since="${task.queuedAt}">${elapsed(task.queuedAt)}</span></div>`;
@@ -138,7 +159,7 @@ function taskState(task, { label, retry = '' }) {
       <span class="timer" data-since="${task.startedAt}">${elapsed(task.startedAt)}</span></div>`;
   }
   if (task.status === 'error') {
-    if (S.review?.deletedAt) return '<div class="state" role="status"><p>Not finished: this review was deleted while the agent was working on it.</p></div>';
+    if (readOnly()) return `<div class="state" role="status"><p>Not finished: this review was ${EXPORT ? 'exported' : 'deleted'} while the agent was working on it.</p></div>`;
     return `<div class="state failed" role="alert"><div><p><b>The agent stopped before finishing.</b> Run it again; if it keeps failing, the details below say why.</p>
       <details><summary>Error details</summary><pre class="errtext">${esc(task.error)}</pre></details></div>${retry}</div>`;
   }
@@ -314,6 +335,7 @@ async function onRoute() {
   clearTimeout(S.pollTimer);
   hideAsk();
   if (S.route.view === 'home') {
+    if (EXPORT) return location.replace(`#/r/${EXPORT.review.id}/concepts`);
     S.review = null;
     S.rev = 0;
     closeDrawer();
@@ -328,7 +350,7 @@ async function onRoute() {
     S.checkedFor = null;
     closeDrawer();
     // Orders the home list by last opened; a failure only affects that order.
-    api(`/reviews/${S.route.id}/opened`, { method: 'POST', body: {} }).catch(() => {});
+    if (!EXPORT) api(`/reviews/${S.route.id}/opened`, { method: 'POST', body: {} }).catch(() => {});
   }
   $app.replaceChildren();
   delete $app.dataset.page;
@@ -395,7 +417,7 @@ function renderMissing() {
 
 async function renderHome() {
   $tabs.hidden = true;
-  document.body.classList.remove('review-deleted');
+  document.body.classList.remove('read-only');
   $head.replaceChildren();
   document.title = 'PR Review Agent';
   $app.replaceChildren(h('<section class="page narrow"><div class="state" role="status"><span class="spinner" aria-hidden="true"></span><p>Loading…</p></div></section>'));
@@ -412,11 +434,26 @@ async function renderHome() {
   }
   const last = JSON.parse(localStorage.getItem('pr-review:last') || '{}');
   const engine = config.engines.includes(last.engine) ? last.engine : config.defaultEngine;
+  const rootHint = {
+    run: 'Set for this run with --repos-root.',
+    saved: 'Saved in ~/.pr-review-agent/config.json.',
+    guessed: 'Guessed from where pr-review was started. Save it to keep it.',
+  }[config.reposRootSource] ?? '';
   $app.replaceChildren(
     h(`
     <section class="page narrow home" aria-labelledby="home-title">
       <h1 id="home-title">Review a pull request</h1>
       <p class="lede">Paste a pull request. An agent reads the change and the code around it, then explains what you need to know first, how the flow changes, and what every changed line does, with examples.</p>
+      ${
+        config.engines.length
+          ? ''
+          : '<div class="state failed" role="alert"><p><b>No agent found on this machine.</b> Install omp or Claude Code, sign in once, then reload this page. <code>pr-review doctor</code> checks everything this tool needs.</p></div>'
+      }
+      ${
+        config.update?.newer
+          ? `<p class="update-note">Version ${esc(config.update.latest)} is available (you have ${esc(config.update.current)}). Update with <code>${esc(config.update.install)}</code>${copyBtn(config.update.install, 'update command')}</p>`
+          : ''
+      }
       <form id="new-review" class="form">
         <div class="field">
           <label for="f-input">Pull request</label>
@@ -426,9 +463,17 @@ async function renderHome() {
         <details class="options">
           <summary>Agent and repository options</summary>
           <div class="field">
+            <label for="f-root">Repositories folder</label>
+            <div class="inline-field">
+              <input id="f-root" type="text" spellcheck="false" autocomplete="off" value="${esc(config.reposRoot)}" aria-describedby="f-root-hint" />
+              <button type="button" data-save-root>Save</button>
+            </div>
+            <p id="f-root-hint" class="hint">Local clones in this folder are found automatically. ${esc(rootHint)}</p>
+          </div>
+          <div class="field">
             <label for="f-repo">Local clone</label>
             <input id="f-repo" name="repoPath" type="text" spellcheck="false" autocomplete="off" aria-describedby="f-repo-hint" />
-            <p id="f-repo-hint" class="hint">Leave empty to find the repository under <code>${esc(config.reposRoot)}</code>. Needed for <code>#123</code> and for pasted diffs.</p>
+            <p id="f-repo-hint" class="hint">Only if the clone is somewhere else. Needed for <code>#123</code> and for pasted diffs.</p>
           </div>
           <div class="field-row">
             <div class="field">
@@ -445,7 +490,8 @@ async function renderHome() {
           </div>
         </details>
         <p id="form-error" class="field-error" role="alert" hidden></p>
-        <div class="actions"><button type="submit" class="primary">Start review</button></div>
+        <div class="actions"><button type="submit" class="primary" ${config.engines.length ? '' : 'disabled'}>Start review</button></div>
+        <p class="hint">Runs on this machine with your own ${config.engines.map(esc).join(' or ') || 'agent'} sign-in, your local clones and your local skills. Version ${esc(config.version)}.</p>
       </form>
     </section>
     <section class="page narrow" aria-labelledby="recent-title">
@@ -476,7 +522,7 @@ function recentReviewsHtml(list) {
     }
   </li>`;
   if (!list.length) return '<p class="empty">No reviews yet. Paste a pull request above to start one.</p>';
-  return `<p class="sub">${usd(total)} spent across ${plural(list.length, 'review')}${deleted.length ? `, ${deleted.length} of them deleted` : ''}${
+  return `<p class="sub">${usd(total)} estimated across ${plural(list.length, 'review')}${deleted.length ? `, ${deleted.length} of them deleted` : ''}${
     list.some((r) => r.spend.untracked) ? ', not counting runs from before cost tracking' : ''
   }.</p>
     ${open.length ? `<ul class="recent">${open.map(item).join('')}</ul>` : '<p class="empty">No open reviews. Paste a pull request above to start one.</p>'}
@@ -546,7 +592,7 @@ function renderHeader() {
       }
       ${d ? `<span><b class="add">+${numFmt.format(d.additions)}</b> <b class="del">−${numFmt.format(d.deletions)}</b> in ${plural(d.files.length, 'file')}</span>` : ''}
       <span>${engine}${r.workspace && !r.workspace.missing ? '' : ', diff only'}</span>
-      ${c ? `<span class="cost" title="${esc(breakdown)}">Cost so far ${usd(c.totalUsd)}${c.untracked ? `, plus ${plural(c.untracked, 'earlier run')} not tracked` : ''}</span>` : ''}
+      ${c ? `<span class="cost" title="${esc(`Estimated at API prices. ${breakdown}`)}">Est. cost ${usd(c.totalUsd)}${c.untracked ? `, plus ${plural(c.untracked, 'earlier run')} not tracked` : ''}</span>` : ''}
     </div>`),
   );
 }
@@ -569,14 +615,16 @@ function renderTabs() {
               : '';
         return `<a href="#/r/${S.review.id}/${p.id}" ${p.id === S.route.page ? 'aria-current="page"' : ''}>${esc(p.label)} ${status}</a>`;
       }).join('') +
-        `${S.review.meta.number ? '<button type="button" class="quiet tab-action" data-check-updates>Check for new commits</button>' : ''}<button type="button" class="chat-toggle" data-open-panel="list" aria-pressed="${panelList}">Chat</button>`,
+        `${EXPORT ? '' : `<a class="tab-action" href="/api/reviews/${encodeURIComponent(S.review.id)}/export" download>Export</a>`}${
+          S.review.meta.number ? '<button type="button" class="quiet tab-action" data-check-updates>Check for new commits</button>' : ''
+        }<button type="button" class="chat-toggle" data-open-panel="list" aria-pressed="${panelList}">Chat</button>`,
     ),
   );
 }
 
 function renderReview() {
   const r = S.review;
-  document.body.classList.toggle('review-deleted', !!r.deletedAt);
+  document.body.classList.toggle('read-only', readOnly());
   refreshTermRe();
   renderHeader();
   renderUpdateBar();
@@ -602,7 +650,7 @@ function renderReview() {
     S.ui.collapsed = null;
     S.ui.collapsedFor = r.meta.headOid;
   }
-  if (r.meta.number && !r.deletedAt && S.checkedFor !== r.id) {
+  if (r.meta.number && !readOnly() && S.checkedFor !== r.id) {
     S.checkedFor = r.id;
     checkForUpdates({ quiet: true });
   }
@@ -646,7 +694,9 @@ async function checkForUpdates({ quiet = false } = {}) {
 function renderUpdateBar() {
   const r = S.review;
   let html = '';
-  if (r?.deletedAt && S.route.view === 'review') {
+  if (EXPORT && S.route.view === 'review') {
+    html = `<p><b>Exported ${esc(dateTimeFmt.format(EXPORT.exportedAt))}</b> from PR Review Agent ${esc(EXPORT.version)}. A read-only copy: it shows what had been explained when it was exported.</p>`;
+  } else if (r?.deletedAt && S.route.view === 'review') {
     html = `<p><b>Deleted ${esc(dateTimeFmt.format(r.deletedAt))}.</b> This review is read-only: its checked-out code was removed, so the agent can't run. Start a new review of the PR to continue.</p>`;
   } else if (r?.status === 'ready' && S.route.view === 'review') {
     const u = r.update;
@@ -873,7 +923,7 @@ function renderCodeReview() {
   const r = S.review;
   const t = r.sections.review;
   staleRegion('review', t);
-  if (!t) loadSkills();
+  if (!t && !readOnly()) loadSkills();
   const k = S.skills?.id === r.id ? S.skills.state : '';
   const el = region($app, 'review', `${sigOf(t)}|${k}`, () => {
     if (!t) return reviewIntroHtml();
@@ -898,6 +948,7 @@ async function loadSkills() {
 }
 
 function reviewIntroHtml() {
+  if (readOnly()) return '<section class="page reading" aria-labelledby="h-cr"><h2 id="h-cr">Code review</h2><p class="empty">The code review was not run for this review.</p></section>';
   const k = S.skills;
   let found = '<p class="sub">Finding skills…</p>';
   if (k?.state === 'error') found = `<p class="field-error">${esc(k.error)}</p>`;
@@ -911,6 +962,7 @@ function reviewIntroHtml() {
   return `<section class="page reading" aria-labelledby="h-cr"><div class="cta">
     <h2 id="h-cr">Code review</h2>
     <p>The agent goes through every skill and rules file below, reads the ones that apply to this PR in full, and checks the code against them. It reports each problem with its file, line, the rule it breaks and a suggested fix. It runs only when you ask.</p>
+    <p class="sub">The skills come from this repo and from this machine (<code>~/.agents/skills</code>, <code>~/.claude/skills</code>, <code>~/.omp/agent/skills</code>), so two people can get different reviews of the same PR.</p>
     ${found}
     ${runSectionBtn('review', 'Run code review', 'primary')}
   </div></section>`;
@@ -948,7 +1000,7 @@ function reviewResultHtml(t) {
     </section>
     <section class="page reading" aria-labelledby="h-skills">
       <h2 id="h-skills">Skills checked</h2>
-      <p class="sub">${applied} of ${plural(d.skills.length, 'skill and rules file', 'skills and rules files')} applied to this PR.</p>
+      <p class="sub">${applied} of ${plural(d.skills.length, 'skill and rules file', 'skills and rules files')} applied to this PR. Skills come from the repo and from the machine that ran the review.</p>
       <div class="table-wrap"><table class="grid"><thead><tr><th scope="col">Skill or rules file</th><th scope="col">Source</th><th scope="col">Applies</th><th scope="col">Why</th></tr></thead><tbody>
       ${[...d.skills]
         .sort((a, b) => b.applies - a.applies)
@@ -975,7 +1027,7 @@ const viewForThread = (key) =>
 
 async function openTerm(term) {
   openPanel({ kind: 'term', key: term });
-  if (S.review.deletedAt) return; // read-only: show what was explored before
+  if (readOnly()) return; // show what was explored before
   try {
     await api(`/reviews/${S.review.id}/terms`, { method: 'POST', body: { term } });
   } catch (e) {
@@ -1424,6 +1476,7 @@ function renderChanges() {
   staleRegion('changes', t);
   const sig = sigOf(t);
   const sumEl = region($app, 'changes-summary', sig, () => {
+    if (!t && readOnly()) return '<section class="page reading"><p class="empty">The changes were not explained in this review.</p></section>';
     if (!t) {
       return `<section class="page reading" aria-labelledby="h-explain"><div class="cta">
         <h2 id="h-explain">Explain every change</h2>
@@ -1983,7 +2036,7 @@ $ask.addEventListener('submit', async (ev) => {
 });
 
 function askAboutSelection(point) {
-  if (S.route.view !== 'review' || S.review?.status !== 'ready' || S.review.deletedAt) return hideAsk();
+  if (S.route.view !== 'review' || S.review?.status !== 'ready' || readOnly()) return hideAsk();
   const s = (S.route.page === 'changes' && selectedDiffLines(point)) || selectedText(point);
   if (s?.reply) showReply(s);
   else if (s) showAsk(s);
@@ -2029,7 +2082,7 @@ async function act(fn) {
 
 document.addEventListener('click', (ev) => {
   const t = ev.target.closest(
-    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear]',
+    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear],[data-save-root]',
   );
   if (!t) return;
   const d = t.dataset;
@@ -2045,6 +2098,19 @@ document.addEventListener('click', (ev) => {
   if (d.closeDrawer !== undefined) return closeDrawer();
   if (d.askClose !== undefined) return hideAsk({ restoreFocus: true });
   if (d.reloadHome !== undefined) return renderHome();
+  if (d.saveRoot !== undefined) {
+    t.disabled = true;
+    return act(async () => {
+      try {
+        await api('/config', { method: 'POST', body: { reposRoot: document.getElementById('f-root').value } });
+        toast('Saved. Local clones are looked up in that folder from now on.');
+        await renderHome();
+        document.querySelector('details.options')?.setAttribute('open', '');
+      } finally {
+        t.disabled = false;
+      }
+    });
+  }
   if (d.checkUpdates !== undefined) return checkForUpdates();
   if (d.dismissUpdate) {
     S.ui.updateErrorSeen = Number(d.dismissUpdate);
@@ -2169,6 +2235,11 @@ document.addEventListener('keydown', (ev) => {
       ev.preventDefault();
       closeDrawer();
     }
+  }
+  // Enter in the repositories field saves it rather than starting a review.
+  if (ev.key === 'Enter' && ev.target.id === 'f-root') {
+    ev.preventDefault();
+    document.querySelector('[data-save-root]')?.click();
   }
   if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
     ev.target.closest('form.ask-pop, form.chat-form')?.requestSubmit();

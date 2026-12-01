@@ -1,9 +1,11 @@
 {
   "name": "pr-review-agent",
-  "version": "0.1.0",
-  "description": "Local web UI that explains a pull request with a headless coding agent (Claude Code or omp)",
+  "version": "0.2.0",
+  "description": "Local web UI that explains a pull request with your own omp or Claude Code",
   "type": "module",
-  "bin": { "pr-review-agent": "server.mjs" },
+  "bin": { "pr-review": "bin/pr-review.mjs" },
+  "files": ["bin", "lib", "public", "server.mjs", "README.md"],
+  "repository": { "type": "git", "url": "git+ssh://git@github.com/Samratkashipathi/pr-review-agent.git" },
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test 'test/*.test.mjs'"

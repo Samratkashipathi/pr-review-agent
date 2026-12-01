@@ -136,7 +136,9 @@ label { font-weight: 500; }
 .tab-flag { font-size: 12px; font-weight: 500; color: var(--old); }
 .chat-toggle { margin: 4px 0 4px auto; align-self: center; flex: none; }
 .tab-action { margin: 4px 0 4px auto; align-self: center; flex: none; }
-.tab-action + .chat-toggle { margin-left: 8px; }
+.tab-action + .tab-action, .tab-action + .chat-toggle { margin-left: 8px; }
+a.tab-action { padding: 5px 8px; font-size: 14px; text-decoration: none; border-radius: var(--radius-control); }
+a.tab-action:hover { background: var(--ink-2); }
 .chat-toggle[aria-pressed='true'] { background: var(--paper); color: var(--ink-0); border-color: var(--paper); }
 .tab-flag.outdated { color: var(--changed); }
 .update-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 24px; border-top: 1px solid var(--rule); background: rgba(232, 166, 90, 0.08); font-size: 14px; }
@@ -207,7 +209,10 @@ main > [data-region] { display: contents; }
 .options { border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); padding: 10px 0; }
 .options summary { cursor: pointer; color: var(--pencil); font-weight: 500; }
 .options[open] summary { margin-bottom: 14px; }
-.options .field + .field-row { margin-top: 16px; }
+.options .field + .field-row, .options .field + .field { margin-top: 16px; }
+.inline-field { display: flex; gap: 8px; }
+.inline-field input { flex: 1; min-width: 0; }
+.update-note { margin: 0 0 18px; padding: 10px 14px; border: 1px solid var(--rule-strong); border-radius: var(--radius-control); font-size: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .recent { list-style: none; padding: 0; margin: 14px 0 0; }
 .recent li { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--rule); }
 .recent-main { flex: 1; min-width: 0; }
@@ -216,8 +221,8 @@ main > [data-region] { display: contents; }
 .deleted-reviews summary { cursor: pointer; color: var(--pencil); font-weight: 500; }
 .deleted-reviews > .sub { margin: 8px 0 0; }
 .deleted-reviews .recent-main a { color: var(--pencil); }
-/* A deleted review is read-only: its checkout is gone, so nothing can start an agent. */
-.review-deleted :is([data-run-section], [data-explain-block], [data-ask-block], [data-check-updates], [data-update-review],
+/* Deleted and exported reviews are read-only: nothing can start an agent. */
+.read-only :is([data-run-section], [data-explain-block], [data-ask-block], [data-check-updates], [data-update-review],
   [data-term-retry], [data-sel-retry], [data-chat-retry], [data-since-retry], #drawer form.chat-form) { display: none !important; }
 .meta { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--pencil); font-size: 13.5px; margin: 2px 0 0; }
 
