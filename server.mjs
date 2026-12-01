@@ -3,7 +3,7 @@
 // coding agent (omp or Claude Code) running read-only against the PR checkout.
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, sep } from 'node:path';
@@ -32,6 +32,8 @@ const HOME = process.env.PR_REVIEW_HOME || join(homedir(), '.pr-review-agent');
 const REVIEWS = join(HOME, 'reviews');
 // omp sessions per review: the seeded base session, and one per conversation.
 const SESSIONS = join(HOME, 'sessions');
+// Append-only log of every agent run and what it cost; never rewritten or pruned.
+const SPEND_LOG = join(HOME, 'spend.jsonl');
 const PORT = Number(process.env.PORT || 4477);
 const DEFAULT_ENGINE = process.env.PR_REVIEW_ENGINE || 'omp';
 // Local clones under this folder are reused automatically when no repo path is given.
@@ -109,6 +111,7 @@ async function loadAll() {
         r.error = 'The server restarted while the PR was loading. Start a new review.';
       }
       if (r.workspace && !existsSync(r.workspace.path)) r.workspace.missing = true;
+      r.spend ??= spendFromResults(r); // reviews from before the running total existed
       reviews.set(r.id, r);
     } catch (e) {
       console.warn(`skipping ${name}: ${e.message}`);
@@ -144,11 +147,13 @@ const catalogFor = (review) => skillCatalog({ cwd: agentCwd(review), changedPath
 // Runs one agent task and records its lifecycle in `slot` (a task object
 // living inside `review`): queued → running → done | error. `thread` is the session
 // file a conversation keeps across follow-ups.
-async function runTask(review, slot, { task, schema, skills = false, thread }) {
+async function runTask(review, slot, { task, schema, skills = false, thread, spend }) {
   Object.assign(slot, { status: 'queued', queuedAt: Date.now(), startedAt: null, finishedAt: null, error: null, data: null });
   save(review);
+  let res = null;
+  let failure = null;
   try {
-    const res = await runAgent({
+    res = await runAgent({
       engine: review.input.engine,
       model: review.input.model,
       cwd: agentCwd(review),
@@ -164,15 +169,14 @@ async function runTask(review, slot, { task, schema, skills = false, thread }) {
       },
     });
     Object.assign(slot, { status: 'done', data: res.data, costUsd: res.costUsd, usage: res.usage });
-    if (res.seed) {
-      // The one-off run that writes the review's shared context to the prompt cache.
-      const o = (review.overhead ??= { costUsd: 0, usage: {} });
-      o.costUsd += res.seed.costUsd;
-      for (const [k, v] of Object.entries(res.seed.usage)) o.usage[k] = (o.usage[k] ?? 0) + v;
-    }
   } catch (e) {
-    Object.assign(slot, { status: 'error', error: e.message });
+    failure = e;
+    Object.assign(slot, { status: 'error', error: e.message, costUsd: e.costUsd, usage: e.usage });
   }
+  const run = res ?? failure;
+  // The one-off run that writes the review's shared context to the prompt cache.
+  if (run.seed) recordSpend(review, 'setup', 'shared context', run.seed, 'done');
+  recordSpend(review, spend.part, spend.key, run, res ? 'done' : 'error');
   slot.finishedAt = Date.now();
   save(review);
 }
@@ -182,31 +186,63 @@ async function runTask(review, slot, { task, schema, skills = false, thread }) {
 function runSection(review, name) {
   const s = SECTIONS[name];
   const slot = (review.sections[name] = { headOid: review.meta.headOid });
-  return runTask(review, slot, { task: s.task(review), schema: SCHEMAS[name], skills: !!s.skills });
+  return runTask(review, slot, { task: s.task(review), schema: SCHEMAS[name], skills: !!s.skills, spend: { part: name === 'review' ? 'review' : 'pages', key: name } });
 }
 
 const usageTokens = (u) => (u ? (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) : 0);
+const emptySpend = () => ({ totalUsd: 0, parts: {}, tokens: 0, runs: 0, untracked: 0 });
+let spendLogChain = Promise.resolve();
 
-// What a review has cost so far, by kind of run. Runs from before cost tracking existed
-// are counted in `untracked`.
-function costOf(review) {
-  const parts = { pages: 0, review: 0, terms: 0, lines: 0, questions: 0, chats: 0, updates: 0, setup: review.overhead?.costUsd ?? 0 };
-  let tokens = usageTokens(review.overhead?.usage);
-  let untracked = 0;
-  const add = (part, t) => {
-    if (!t || t.status !== 'done') return;
-    if (typeof t.costUsd !== 'number') return void untracked++;
-    parts[part] += t.costUsd;
-    tokens += usageTokens(t.usage);
+// Adds one agent run to the review's running total (kept across re-runs, failures and
+// deletion) and to the spend log. Runs that never reached the model cost nothing.
+function recordSpend(review, part, key, { costUsd, usage }, status) {
+  if (typeof costUsd !== 'number') return;
+  const s = (review.spend ??= emptySpend());
+  s.totalUsd += costUsd;
+  s.parts[part] = (s.parts[part] ?? 0) + costUsd;
+  s.tokens += usageTokens(usage);
+  s.runs++;
+  const m = review.meta;
+  const line = JSON.stringify({
+    at: new Date().toISOString(),
+    review: review.id,
+    repo: m.repo ? `${m.owner}/${m.repo}` : null,
+    pr: m.number ?? null,
+    title: m.title,
+    engine: review.input.engine,
+    model: review.input.model || null,
+    part,
+    key,
+    status,
+    costUsd,
+    usage: usage ?? null,
+  });
+  spendLogChain = spendLogChain.then(() => appendFile(SPEND_LOG, `${line}\n`)).catch((e) => console.error(`spend log: ${e.message}`));
+}
+
+// Starting total for a review saved before running totals existed: the cost of the results
+// it still holds. Results without a recorded cost are counted in `untracked`.
+function spendFromResults(review) {
+  const s = emptySpend();
+  const add = (part, costUsd, usage) => {
+    s.parts[part] = (s.parts[part] ?? 0) + costUsd;
+    s.totalUsd += costUsd;
+    s.tokens += usageTokens(usage);
+    s.runs++;
   };
-  for (const [name, t] of Object.entries(review.sections ?? {})) add(name === 'review' ? 'review' : 'pages', t);
-  Object.values(review.terms ?? {}).forEach((t) => add('terms', t));
-  Object.values(review.blocks ?? {}).forEach((t) => add('lines', t));
-  Object.values(review.selections ?? {}).forEach((t) => add('questions', t));
-  for (const th of Object.values(review.chats ?? {})) th.messages.forEach((m) => m.role === 'assistant' && add('chats', m));
-  add('updates', review.since?.analysis);
-  const totalUsd = Object.values(parts).reduce((a, b) => a + b, 0);
-  return { totalUsd, parts, tokens, untracked };
+  const result = (part, t) => {
+    if (!t || t.status !== 'done') return;
+    if (typeof t.costUsd !== 'number') return void s.untracked++;
+    add(part, t.costUsd, t.usage);
+  };
+  if (review.overhead) add('setup', review.overhead.costUsd, review.overhead.usage);
+  for (const [name, t] of Object.entries(review.sections ?? {})) result(name === 'review' ? 'review' : 'pages', t);
+  Object.values(review.terms ?? {}).forEach((t) => result('terms', t));
+  Object.values(review.blocks ?? {}).forEach((t) => result('lines', t));
+  Object.values(review.selections ?? {}).forEach((t) => result('questions', t));
+  for (const th of Object.values(review.chats ?? {})) th.messages.forEach((m) => m.role === 'assistant' && result('chats', m));
+  result('updates', review.since?.analysis);
+  return s;
 }
 
 // Moves the review to the PR's latest commits and analyses only what changed since the
@@ -255,7 +291,7 @@ async function updateReview(review) {
     };
     review.update = { status: 'done', upToDate: false, finishedAt: Date.now() };
     log(review, `Updated to ${next.meta.headOid.slice(0, 7)}: ${sinceDiff.files.length} files changed since ${fromOid.slice(0, 7)}.`);
-    if (sinceDiff.files.length) runTask(review, review.since.analysis, { task: sinceTask(review), schema: SCHEMAS.since });
+    if (sinceDiff.files.length) runTask(review, review.since.analysis, { task: sinceTask(review), schema: SCHEMAS.since, spend: { part: 'updates', key: next.meta.headOid } });
   } catch (e) {
     review.update = { status: 'error', error: e.message, finishedAt: Date.now() };
   } finally {
@@ -293,6 +329,7 @@ function createReview({ input, repoPath, engine, model }) {
     selSeq: 0,
     chats: {},
     chatSeq: 0,
+    spend: emptySpend(),
   };
   reviews.set(review.id, review);
   save(review);
@@ -390,6 +427,7 @@ function getReview(id) {
 }
 
 function requireReady(review) {
+  if (review.deletedAt) throw httpError(409, 'This review was deleted. Its pages stay readable; start a new review of the PR to run the agent again.');
   if (review.status !== 'ready') throw httpError(409, 'This review is still loading. Try again once the PR has loaded.');
 }
 
@@ -418,10 +456,10 @@ async function serveStatic(res, pathname) {
 }
 
 // Starts a task unless one for the same key is already running or (without `retry`) done.
-function startOnce(review, group, key, retry, task, schema) {
+function startOnce(review, group, key, retry, task, schema, part) {
   const existing = group[key];
   if (isBusy(existing) || (existing?.status === 'done' && !retry)) return false;
-  runTask(review, (group[key] = {}), { task: task(), schema });
+  runTask(review, (group[key] = {}), { task: task(), schema, spend: { part, key } });
   return true;
 }
 
@@ -454,7 +492,8 @@ async function route(req, res) {
         engine: r.input.engine,
         createdAt: r.createdAt,
         openedAt: r.openedAt ?? r.createdAt,
-        cost: costOf(r),
+        deletedAt: r.deletedAt ?? null,
+        spend: r.spend,
       }));
     return send(res, 200, list);
   }
@@ -468,15 +507,19 @@ async function route(req, res) {
   if (!sub && method === 'GET') {
     const since = Number(url.searchParams.get('since'));
     if (since && since === review.rev) return send(res, 200, { rev: review.rev, unchanged: true });
-    return send(res, 200, { ...review, cost: costOf(review) });
+    return send(res, 200, review);
   }
+  // DELETE /api/reviews/:id: stops its agents and frees its disk (checkout, sessions). The
+  // review itself stays, read-only, with its pages, chats and cost history.
   if (!sub && method === 'DELETE') {
-    reviews.delete(id);
+    if (review.deletedAt) return send(res, 200, { ok: true });
     aborts.get(id)?.abort();
     aborts.delete(id);
     await removeWorkspace(review.workspace);
     await rm(sessionDir(review), { recursive: true, force: true });
-    await rm(join(REVIEWS, `${id}.json`), { force: true });
+    if (review.workspace) review.workspace.missing = true;
+    review.deletedAt = Date.now();
+    save(review);
     return send(res, 200, { ok: true });
   }
 
@@ -509,7 +552,7 @@ async function route(req, res) {
     const { term, retry } = await readBody(req);
     const key = typeof term === 'string' ? term.trim() : '';
     if (!key || key.length > 200) throw httpError(400, 'Name a term of at most 200 characters.');
-    startOnce(review, review.terms, key, retry, () => termTask(review, key), SCHEMAS.term);
+    startOnce(review, review.terms, key, retry, () => termTask(review, key), SCHEMAS.term, 'terms');
     return send(res, 202, { ok: true });
   }
 
@@ -518,7 +561,7 @@ async function route(req, res) {
     requireReady(review);
     if (!findBlock(review.diff, arg)) throw httpError(404, 'Unknown change block.');
     const { retry } = await readBody(req);
-    startOnce(review, review.blocks, arg, retry, () => blockTask(review, arg), SCHEMAS.block);
+    startOnce(review, review.blocks, arg, retry, () => blockTask(review, arg), SCHEMAS.block, 'lines');
     return send(res, 202, { ok: true });
   }
 
@@ -537,7 +580,7 @@ async function route(req, res) {
       createdAt: Date.now(),
       headOid: review.meta.headOid,
     });
-    runTask(review, slot, { task: selectionTask(review, slot), schema: SCHEMAS.selection });
+    runTask(review, slot, { task: selectionTask(review, slot), schema: SCHEMAS.selection, spend: { part: 'questions', key: sid } });
     return send(res, 201, { id: sid });
   }
 
@@ -563,7 +606,7 @@ async function route(req, res) {
     requireReady(review);
     if (!review.since?.diff.files.length) throw httpError(404, 'There are no new changes to review.');
     if (isBusy(review.since.analysis)) return send(res, 200, { ok: true });
-    runTask(review, review.since.analysis, { task: sinceTask(review), schema: SCHEMAS.since });
+    runTask(review, review.since.analysis, { task: sinceTask(review), schema: SCHEMAS.since, spend: { part: 'updates', key: review.since.toOid } });
     return send(res, 202, { ok: true });
   }
 
@@ -573,7 +616,7 @@ async function route(req, res) {
     const slot = review.selections?.[arg];
     if (!slot) throw httpError(404, 'Unknown question.');
     if (isBusy(slot)) return send(res, 200, { ok: true });
-    runTask(review, slot, { task: selectionTask(review, slot), schema: SCHEMAS.selection });
+    runTask(review, slot, { task: selectionTask(review, slot), schema: SCHEMAS.selection, spend: { part: 'questions', key: arg } });
     return send(res, 202, { ok: true });
   }
 
@@ -621,7 +664,7 @@ async function route(req, res) {
 function runChat(review, thread, slot) {
   const file = threadSession(review, thread.key);
   const resumed = review.input.engine === 'omp' && existsSync(file);
-  return runTask(review, slot, { task: chatTask(review, thread, { resumed }), schema: SCHEMAS.chat, thread: file });
+  return runTask(review, slot, { task: chatTask(review, thread, { resumed }), schema: SCHEMAS.chat, thread: file, spend: { part: 'chats', key: thread.key } });
 }
 
 // Returns the thread for `key`, creating it when the key names something that exists.

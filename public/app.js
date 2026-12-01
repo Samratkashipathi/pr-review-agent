@@ -138,6 +138,7 @@ function taskState(task, { label, retry = '' }) {
       <span class="timer" data-since="${task.startedAt}">${elapsed(task.startedAt)}</span></div>`;
   }
   if (task.status === 'error') {
+    if (S.review?.deletedAt) return '<div class="state" role="status"><p>Not finished: this review was deleted while the agent was working on it.</p></div>';
     return `<div class="state failed" role="alert"><div><p><b>The agent stopped before finishing.</b> Run it again; if it keeps failing, the details below say why.</p>
       <details><summary>Error details</summary><pre class="errtext">${esc(task.error)}</pre></details></div>${retry}</div>`;
   }
@@ -394,6 +395,7 @@ function renderMissing() {
 
 async function renderHome() {
   $tabs.hidden = true;
+  document.body.classList.remove('review-deleted');
   $head.replaceChildren();
   document.title = 'PR Review Agent';
   $app.replaceChildren(h('<section class="page narrow"><div class="state" role="status"><span class="spinner" aria-hidden="true"></span><p>Loading…</p></div></section>'));
@@ -448,30 +450,43 @@ async function renderHome() {
     </section>
     <section class="page narrow" aria-labelledby="recent-title">
       <h2 id="recent-title" tabindex="-1">Recent reviews</h2>
-      ${
-        list.length
-          ? `<p class="sub">${usd(list.reduce((a, r) => a + (r.cost?.totalUsd ?? 0), 0))} spent across ${plural(list.length, 'review')}${
-              list.some((r) => r.cost?.untracked) ? ', not counting runs from before cost tracking' : ''
-            }.</p>
-            <ul class="recent">${list
-              .map(
-                (r) => `<li>
-              <div class="recent-main">
-                <a href="#/r/${r.id}/concepts">${esc(r.title)}</a>
-                <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><span>Opened <time datetime="${new Date(r.openedAt).toISOString()}">${dateTimeFmt.format(r.openedAt)}</time></span>${
-                  r.cost ? `<span class="cost">${r.cost.totalUsd || !r.cost.untracked ? `Cost ${usd(r.cost.totalUsd)}` : 'Cost not tracked'}</span>` : ''
-                }</p>
-              </div>
-              <span class="pill ${r.status}">${{ preparing: 'Loading', ready: 'Ready', error: 'Failed' }[r.status] ?? r.status}</span>
-              <button type="button" class="quiet danger" data-delete-review="${r.id}" aria-label="Delete review: ${esc(r.title)}">Delete</button>
-            </li>`,
-              )
-              .join('')}</ul>`
-          : '<p class="empty">No reviews yet. Paste a pull request above to start one.</p>'
-      }
+      ${recentReviewsHtml(list)}
     </section>`),
   );
   document.getElementById('new-review').addEventListener('submit', submitReview);
+}
+
+// Open reviews, then deleted ones: deleting keeps a review's pages, chats and cost.
+function recentReviewsHtml(list) {
+  const open = list.filter((r) => !r.deletedAt);
+  const deleted = list.filter((r) => r.deletedAt);
+  const total = list.reduce((a, r) => a + (r.spend?.totalUsd ?? 0), 0);
+  const item = (r) => `<li>
+    <div class="recent-main">
+      <a href="#/r/${r.id}/concepts">${esc(r.title)}</a>
+      <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><span>Opened <time datetime="${new Date(r.openedAt).toISOString()}">${dateTimeFmt.format(r.openedAt)}</time></span>${
+        r.deletedAt ? `<span>Deleted <time datetime="${new Date(r.deletedAt).toISOString()}">${dateTimeFmt.format(r.deletedAt)}</time></span>` : ''
+      }<span class="cost">${r.spend.totalUsd || !r.spend.untracked ? `Cost ${usd(r.spend.totalUsd)}` : 'Cost not tracked'}</span></p>
+    </div>
+    ${
+      r.deletedAt
+        ? '<span class="pill">Deleted</span>'
+        : `<span class="pill ${r.status}">${{ preparing: 'Loading', ready: 'Ready', error: 'Failed' }[r.status] ?? r.status}</span>
+    <button type="button" class="quiet danger" data-delete-review="${r.id}" aria-label="Delete review: ${esc(r.title)}">Delete</button>`
+    }
+  </li>`;
+  if (!list.length) return '<p class="empty">No reviews yet. Paste a pull request above to start one.</p>';
+  return `<p class="sub">${usd(total)} spent across ${plural(list.length, 'review')}${deleted.length ? `, ${deleted.length} of them deleted` : ''}${
+    list.some((r) => r.spend.untracked) ? ', not counting runs from before cost tracking' : ''
+  }.</p>
+    ${open.length ? `<ul class="recent">${open.map(item).join('')}</ul>` : '<p class="empty">No open reviews. Paste a pull request above to start one.</p>'}
+    ${
+      deleted.length
+        ? `<details class="deleted-reviews"><summary>Deleted reviews (${deleted.length})</summary>
+      <p class="sub">Kept read-only with their pages, chats and cost. Their checked-out code was removed.</p>
+      <ul class="recent">${deleted.map(item).join('')}</ul></details>`
+        : ''
+    }`;
 }
 
 async function submitReview(ev) {
@@ -511,7 +526,7 @@ function renderHeader() {
   const d = r.diff;
   document.title = `${m.title} | PR Review Agent`;
   const engine = `${esc(r.input.engine)}${r.input.model ? ` (${esc(r.input.model)})` : ''}`;
-  const c = r.cost;
+  const c = r.spend;
   const breakdown = c
     ? Object.entries(c.parts)
         .filter(([, v]) => v > 0)
@@ -561,6 +576,7 @@ function renderTabs() {
 
 function renderReview() {
   const r = S.review;
+  document.body.classList.toggle('review-deleted', !!r.deletedAt);
   refreshTermRe();
   renderHeader();
   renderUpdateBar();
@@ -586,7 +602,7 @@ function renderReview() {
     S.ui.collapsed = null;
     S.ui.collapsedFor = r.meta.headOid;
   }
-  if (r.meta.number && S.checkedFor !== r.id) {
+  if (r.meta.number && !r.deletedAt && S.checkedFor !== r.id) {
     S.checkedFor = r.id;
     checkForUpdates({ quiet: true });
   }
@@ -630,7 +646,9 @@ async function checkForUpdates({ quiet = false } = {}) {
 function renderUpdateBar() {
   const r = S.review;
   let html = '';
-  if (r?.status === 'ready' && S.route.view === 'review') {
+  if (r?.deletedAt && S.route.view === 'review') {
+    html = `<p><b>Deleted ${esc(dateTimeFmt.format(r.deletedAt))}.</b> This review is read-only: its checked-out code was removed, so the agent can't run. Start a new review of the PR to continue.</p>`;
+  } else if (r?.status === 'ready' && S.route.view === 'review') {
     const u = r.update;
     if (u?.status === 'running') {
       html = '<span class="spinner sm" aria-hidden="true"></span><p>Fetching the new commits and comparing them with the reviewed version…</p>';
@@ -957,6 +975,7 @@ const viewForThread = (key) =>
 
 async function openTerm(term) {
   openPanel({ kind: 'term', key: term });
+  if (S.review.deletedAt) return; // read-only: show what was explored before
   try {
     await api(`/reviews/${S.review.id}/terms`, { method: 'POST', body: { term } });
   } catch (e) {
@@ -1964,7 +1983,7 @@ $ask.addEventListener('submit', async (ev) => {
 });
 
 function askAboutSelection(point) {
-  if (S.route.view !== 'review' || S.review?.status !== 'ready') return hideAsk();
+  if (S.route.view !== 'review' || S.review?.status !== 'ready' || S.review.deletedAt) return hideAsk();
   const s = (S.route.page === 'changes' && selectedDiffLines(point)) || selectedText(point);
   if (s?.reply) showReply(s);
   else if (s) showAsk(s);
@@ -2121,10 +2140,10 @@ document.addEventListener('click', (ev) => {
   }
   if (d.deleteReview) {
     const title = t.closest('li')?.querySelector('a')?.textContent ?? 'this review';
-    if (!confirm(`Delete “${title}”? Its explanations and checked-out code are removed.`)) return;
+    if (!confirm(`Delete “${title}”? Its agents stop and its checked-out code is removed. Its pages, chats and cost stay under “Deleted reviews”.`)) return;
     return act(async () => {
       await api(`/reviews/${d.deleteReview}`, { method: 'DELETE' });
-      toast(`Deleted “${title}”.`);
+      toast(`Deleted “${title}”. It is kept under “Deleted reviews”.`);
       await renderHome();
       document.getElementById('recent-title')?.focus();
     });

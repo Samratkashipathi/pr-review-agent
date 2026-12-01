@@ -212,6 +212,13 @@ main > [data-region] { display: contents; }
 .recent li { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--rule); }
 .recent-main { flex: 1; min-width: 0; }
 .recent-main a { font-weight: 500; overflow-wrap: anywhere; }
+.deleted-reviews { margin-top: 22px; }
+.deleted-reviews summary { cursor: pointer; color: var(--pencil); font-weight: 500; }
+.deleted-reviews > .sub { margin: 8px 0 0; }
+.deleted-reviews .recent-main a { color: var(--pencil); }
+/* A deleted review is read-only: its checkout is gone, so nothing can start an agent. */
+.review-deleted :is([data-run-section], [data-explain-block], [data-ask-block], [data-check-updates], [data-update-review],
+  [data-term-retry], [data-sel-retry], [data-chat-retry], [data-since-retry], #drawer form.chat-form) { display: none !important; }
 .meta { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--pencil); font-size: 13.5px; margin: 2px 0 0; }
 
 /* ---------- page 1 ---------- */
