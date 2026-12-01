@@ -209,10 +209,12 @@ main > [data-region] { display: contents; }
 .options { border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); padding: 10px 0; }
 .options summary { cursor: pointer; color: var(--pencil); font-weight: 500; }
 .options[open] summary { margin-bottom: 14px; }
-.options .field + .field-row, .options .field + .field { margin-top: 16px; }
+.options > .field + .field-row, .options > .field + .field { margin-top: 16px; }
 .inline-field { display: flex; gap: 8px; }
 .inline-field input { flex: 1; min-width: 0; }
 .update-note { margin: 0 0 18px; padding: 10px 14px; border: 1px solid var(--rule-strong); border-radius: var(--radius-control); font-size: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.disk-note { margin: 10px 0 0; padding: 10px 14px; border-left: 3px solid var(--rule-strong); background: var(--ink-1); border-radius: 0 var(--radius-control) var(--radius-control) 0; font-size: 14px; color: var(--pencil); }
+.disk-note b { color: var(--paper); font-weight: 600; }
 .recent { list-style: none; padding: 0; margin: 14px 0 0; }
 .recent li { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--rule); }
 .recent-main { flex: 1; min-width: 0; }

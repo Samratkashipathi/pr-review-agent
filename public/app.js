@@ -68,6 +68,7 @@ const cap = (s) => (s ? String(s)[0].toUpperCase() + String(s).slice(1) : '');
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 const usd = (n) => (n > 0 && n < 0.01 ? 'under $0.01' : `$${(n ?? 0).toFixed(2)}`);
+const fmtBytes = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 const tokensOf = (u) => (u ? (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) : 0);
 // "$0.31 (61K tokens, 85% read from cache)" for one agent run; empty when it was not tracked.
@@ -500,6 +501,27 @@ async function renderHome() {
     </section>`),
   );
   document.getElementById('new-review').addEventListener('submit', submitReview);
+  fillDisk();
+}
+
+// Disk use is measured after the list renders: a checkout takes a moment to measure.
+async function fillDisk() {
+  const disk = await api('/disk').catch(() => null);
+  if (!disk || S.route.view !== 'home') return;
+  for (const [id, bytes] of Object.entries(disk.reviews)) {
+    const el = document.querySelector(`[data-disk="${CSS.escape(id)}"]`);
+    if (el && bytes) {
+      el.textContent = `Uses ${fmtBytes(bytes)}`;
+      el.hidden = false;
+    }
+  }
+  const note = document.getElementById('disk-note');
+  const total = Object.values(disk.reviews).reduce((a, b) => a + b, 0);
+  if (!note || !total) return;
+  note.innerHTML = `Open reviews use <b>${fmtBytes(total)}</b> of disk, almost all of it a checkout of each PR's code (<code>~/.pr-review-agent/worktrees</code>) plus agent sessions. <b>Delete a review when you're done with it</b>: that frees its checkout and sessions, and keeps its pages, chats and cost readable under “Deleted reviews” (all review records: ${fmtBytes(disk.records)}).${
+    disk.clones ? ` Clones the tool made where no local clone was found take ${fmtBytes(disk.clones)} in <code>~/.pr-review-agent/repos</code>; they are shared by reviews and kept.` : ''
+  }`;
+  note.hidden = false;
 }
 
 // Open reviews, then deleted ones: deleting keeps a review's pages, chats and cost.
@@ -512,7 +534,7 @@ function recentReviewsHtml(list) {
       <a href="#/r/${r.id}/concepts">${esc(r.title)}</a>
       <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><span>Opened <time datetime="${new Date(r.openedAt).toISOString()}">${dateTimeFmt.format(r.openedAt)}</time></span>${
         r.deletedAt ? `<span>Deleted <time datetime="${new Date(r.deletedAt).toISOString()}">${dateTimeFmt.format(r.deletedAt)}</time></span>` : ''
-      }<span class="cost">${r.spend.totalUsd || !r.spend.untracked ? `Cost ${usd(r.spend.totalUsd)}` : 'Cost not tracked'}</span></p>
+      }<span class="cost">${r.spend.totalUsd || !r.spend.untracked ? `Cost ${usd(r.spend.totalUsd)}` : 'Cost not tracked'}</span>${r.deletedAt ? '' : `<span data-disk="${esc(r.id)}" hidden></span>`}</p>
     </div>
     ${
       r.deletedAt
@@ -525,7 +547,7 @@ function recentReviewsHtml(list) {
   return `<p class="sub">${usd(total)} estimated across ${plural(list.length, 'review')}${deleted.length ? `, ${deleted.length} of them deleted` : ''}${
     list.some((r) => r.spend.untracked) ? ', not counting runs from before cost tracking' : ''
   }.</p>
-    ${open.length ? `<ul class="recent">${open.map(item).join('')}</ul>` : '<p class="empty">No open reviews. Paste a pull request above to start one.</p>'}
+    ${open.length ? `<p id="disk-note" class="disk-note" hidden></p><ul class="recent">${open.map(item).join('')}</ul>` : '<p class="empty">No open reviews. Paste a pull request above to start one.</p>'}
     ${
       deleted.length
         ? `<details class="deleted-reviews"><summary>Deleted reviews (${deleted.length})</summary>
@@ -617,6 +639,8 @@ function renderTabs() {
       }).join('') +
         `${EXPORT ? '' : `<a class="tab-action" href="/api/reviews/${encodeURIComponent(S.review.id)}/export" download>Export</a>`}${
           S.review.meta.number ? '<button type="button" class="quiet tab-action" data-check-updates>Check for new commits</button>' : ''
+        }${
+          readOnly() ? '' : `<button type="button" class="quiet tab-action danger" data-delete-review="${esc(S.review.id)}" title="Done reviewing? Deleting frees its checkout of the code.">Delete</button>`
         }<button type="button" class="chat-toggle" data-open-panel="list" aria-pressed="${panelList}">Chat</button>`,
     ),
   );
@@ -2205,11 +2229,18 @@ document.addEventListener('click', (ev) => {
     return;
   }
   if (d.deleteReview) {
-    const title = t.closest('li')?.querySelector('a')?.textContent ?? 'this review';
-    if (!confirm(`Delete “${title}”? Its agents stop and its checked-out code is removed. Its pages, chats and cost stay under “Deleted reviews”.`)) return;
+    const rid = d.deleteReview;
+    const title = t.closest('li')?.querySelector('a')?.textContent ?? S.review?.meta.title ?? 'this review';
     return act(async () => {
-      await api(`/reviews/${d.deleteReview}`, { method: 'DELETE' });
-      toast(`Deleted “${title}”. It is kept under “Deleted reviews”.`);
+      const bytes = (await api('/disk').catch(() => null))?.reviews?.[rid];
+      const frees = bytes ? `frees ${fmtBytes(bytes)}: its checkout of the PR's code and its agent sessions` : "frees its checkout of the PR's code and its agent sessions";
+      if (!confirm(`Delete “${title}”?\n\nThis ${frees}, and stops its agents. Its pages, chats and cost stay readable under “Deleted reviews”.`)) return;
+      await api(`/reviews/${rid}`, { method: 'DELETE' });
+      toast(`Deleted “${title}”${bytes ? `, freeing ${fmtBytes(bytes)}` : ''}. It is kept under “Deleted reviews”.`);
+      if (S.route.view === 'review') {
+        location.hash = '#/';
+        return;
+      }
       await renderHome();
       document.getElementById('recent-title')?.focus();
     });

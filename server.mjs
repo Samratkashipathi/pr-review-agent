@@ -25,6 +25,7 @@ import {
 } from './lib/prompts.mjs';
 import { skillCatalog } from './lib/skills.mjs';
 import { advanceWorkspace, fetchPrHead, removeWorkspace, resolveSource } from './lib/source.mjs';
+import { run } from './lib/proc.mjs';
 import { installedEngines } from './lib/env.mjs';
 import { buildExport, exportName } from './lib/export.mjs';
 import { loadSettings, saveSettings } from './lib/settings.mjs';
@@ -258,6 +259,31 @@ function spendFromResults(review) {
   return s;
 }
 
+// ---------- disk ----------
+
+// Bytes `path` takes on disk; 0 when it is missing or cannot be measured.
+async function bytesOf(path) {
+  if (!existsSync(path)) return 0;
+  try {
+    return Number((await run('du', ['-sk', path], { timeoutMs: 60_000 })).split(/\s/)[0]) * 1024 || 0;
+  } catch {
+    return 0;
+  }
+}
+
+// What Delete would free for a review: its checkout of the PR's code and its omp sessions.
+// Measured at most every 5 minutes; checkouts are large and change only on update/delete.
+const diskCache = new Map();
+async function diskOf(review) {
+  const cached = diskCache.get(review.id);
+  if (cached && Date.now() - cached.at < 5 * 60_000) return cached.bytes;
+  const ws = review.workspace;
+  const bytes = (ws?.kind === 'worktree' && !ws.missing ? await bytesOf(ws.path) : 0) + (await bytesOf(sessionDir(review)));
+  // A review still loading is still checking out its code: measure it again next time.
+  if (review.status === 'ready') diskCache.set(review.id, { at: Date.now(), bytes });
+  return bytes;
+}
+
 // Moves the review to the PR's latest commits and analyses only what changed since the
 // head it last reviewed. Earlier analyses stay, marked with the commit they describe.
 async function updateReview(review) {
@@ -303,6 +329,7 @@ async function updateReview(review) {
       analysis: {},
     };
     review.update = { status: 'done', upToDate: false, finishedAt: Date.now() };
+    diskCache.delete(review.id);
     log(review, `Updated to ${next.meta.headOid.slice(0, 7)}: ${sinceDiff.files.length} files changed since ${fromOid.slice(0, 7)}.`);
     if (sinceDiff.files.length) runTask(review, review.since.analysis, { task: sinceTask(review), schema: SCHEMAS.since, spend: { part: 'updates', key: next.meta.headOid } });
   } catch (e) {
@@ -514,6 +541,13 @@ async function route(req, res) {
     }
     return send(res, 200, configBody());
   }
+  // GET /api/disk: space each open review uses (freed by Delete), the kept review records,
+  // and clones the tool made because no local clone was found (shared, kept).
+  if (resource === 'disk' && method === 'GET') {
+    const open = {};
+    for (const r of reviews.values()) if (!r.deletedAt) open[r.id] = await diskOf(r);
+    return send(res, 200, { reviews: open, records: await bytesOf(REVIEWS), clones: await bytesOf(join(HOME, 'repos')) });
+  }
   if (resource !== 'reviews') throw httpError(404, 'Unknown endpoint.');
 
   if (!id && method === 'GET') {
@@ -565,6 +599,7 @@ async function route(req, res) {
     await rm(sessionDir(review), { recursive: true, force: true });
     if (review.workspace) review.workspace.missing = true;
     review.deletedAt = Date.now();
+    diskCache.delete(review.id);
     save(review);
     return send(res, 200, { ok: true });
   }
