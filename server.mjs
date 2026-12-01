@@ -443,7 +443,7 @@ async function route(req, res) {
 
   if (!id && method === 'GET') {
     const list = [...reviews.values()]
-      .sort((a, b) => b.createdAt - a.createdAt)
+      .sort((a, b) => (b.openedAt ?? b.createdAt) - (a.openedAt ?? a.createdAt))
       .map((r) => ({
         id: r.id,
         title: r.meta.title,
@@ -453,6 +453,7 @@ async function route(req, res) {
         status: r.status,
         engine: r.input.engine,
         createdAt: r.createdAt,
+        openedAt: r.openedAt ?? r.createdAt,
         cost: costOf(r),
       }));
     return send(res, 200, list);
@@ -486,6 +487,13 @@ async function route(req, res) {
     if (isBusy(review.sections[arg])) return send(res, 200, { ok: true });
     runSection(review, arg);
     return send(res, 202, { ok: true });
+  }
+
+  // POST /api/reviews/:id/opened: the reviewer opened it; the home list is ordered by this.
+  if (sub === 'opened' && method === 'POST') {
+    review.openedAt = Date.now();
+    save(review);
+    return send(res, 200, { ok: true });
   }
 
   // GET /api/reviews/:id/skills: the skills and rules files the code review checks.

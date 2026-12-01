@@ -53,6 +53,7 @@ const h = (html) => {
   return t.content;
 };
 const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const dateTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 const numFmt = new Intl.NumberFormat();
 const plural = (n, one, many = `${one}s`) => `${numFmt.format(n)} ${n === 1 ? one : many}`;
 const cap = (s) => (s ? String(s)[0].toUpperCase() + String(s).slice(1) : '');
@@ -325,6 +326,8 @@ async function onRoute() {
     S.check = null;
     S.checkedFor = null;
     closeDrawer();
+    // Orders the home list by last opened; a failure only affects that order.
+    api(`/reviews/${S.route.id}/opened`, { method: 'POST', body: {} }).catch(() => {});
   }
   $app.replaceChildren();
   delete $app.dataset.page;
@@ -455,7 +458,7 @@ async function renderHome() {
                 (r) => `<li>
               <div class="recent-main">
                 <a href="#/r/${r.id}/concepts">${esc(r.title)}</a>
-                <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><time datetime="${new Date(r.createdAt).toISOString()}">${dateFmt.format(r.createdAt)}</time>${
+                <p class="meta">${r.repo ? `<span translate="no">${esc(r.repo)}${r.number ? ` #${r.number}` : ''}</span>` : ''}<span>${esc(r.engine)}</span><span>Opened <time datetime="${new Date(r.openedAt).toISOString()}">${dateTimeFmt.format(r.openedAt)}</time></span>${
                   r.cost ? `<span class="cost">${r.cost.totalUsd || !r.cost.untracked ? `Cost ${usd(r.cost.totalUsd)}` : 'Cost not tracked'}</span>` : ''
                 }</p>
               </div>
