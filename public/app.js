@@ -53,8 +53,30 @@ const readOnly = () => !!(EXPORT || S.review?.deletedAt);
 
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const md = (s) => DOMPurify.sanitize(marked.parse(String(s ?? '')));
-const mdi = (s) => DOMPurify.sanitize(marked.parseInline(String(s ?? '')));
+// Agent output is untrusted: a PR can steer it. Rendered markdown keeps formatting only:
+// no forms, inputs or buttons, none of the data-*/id attributes the page's own handlers act
+// on, nothing that hides or reorders text (style, hidden, font colors and sizes, dir,
+// bdo/bdi), and only `language-*` classes.
+const PURIFY = {
+  ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: ['form', 'input', 'button', 'select', 'textarea', 'option', 'label', 'style', 'link', 'meta', 'font', 'bdo', 'bdi'],
+  FORBID_ATTR: ['style', 'id', 'name', 'hidden', 'tabindex', 'accesskey', 'color', 'bgcolor', 'face', 'size', 'dir'],
+};
+DOMPurify.addHook('uponSanitizeAttribute', (_node, data) => {
+  if (data.attrName === 'class') data.attrValue = data.attrValue.split(/\s+/).filter((c) => /^language-[\w+#.-]+$/.test(c)).join(' ');
+});
+const md = (s) => DOMPurify.sanitize(marked.parse(String(s ?? '')), PURIFY);
+const mdi = (s) => DOMPurify.sanitize(marked.parseInline(String(s ?? '')), PURIFY);
+// Agent markdown for the clipboard (e.g. a PR comment): HTML comments and HTML tags outside
+// code are dropped, so nothing the page did not show ends up pasted into GitHub. Only real
+// HTML tag names count, so `Map<K, V>` or `a<b and c>d` in prose stay as written.
+const HTML_TAG =
+  /<\/?(?:a|abbr|audio|b|bdi|bdo|blockquote|br|button|center|code|dd|del|details|div|dl|dt|em|embed|font|form|h[1-6]|hr|i|iframe|img|input|ins|kbd|li|link|mark|meta|object|ol|p|picture|pre|q|s|samp|script|select|small|source|span|strike|strong|style|sub|summary|sup|svg|table|tbody|td|textarea|tfoot|th|thead|tr|tt|u|ul|var|video)\b[^>]*>/gi;
+const plainMd = (s) =>
+  String(s ?? '')
+    .split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)/)
+    .map((part, i) => (i % 2 ? part : part.replace(/<!--[\s\S]*?(-->|$)/g, '').replace(HTML_TAG, '')))
+    .join('');
 const h = (html) => {
   const t = document.createElement('template');
   t.innerHTML = html.trim();
@@ -85,8 +107,8 @@ function duration(t) {
 function outBlock(s, cls = '') {
   const t = String(s ?? '').trim();
   if (!t) return '';
-  if (t.includes('\n')) return `<pre class="out ${cls}">${esc(t.replace(/^```\w*\n?|\n?```$/g, ''))}</pre>`;
-  return `<div class="out ${cls}">${mdi(t)}</div>`;
+  if (t.includes('\n')) return `<pre class="out ${esc(cls)}">${esc(t.replace(/^```\w*\n?|\n?```$/g, ''))}</pre>`;
+  return `<div class="out ${esc(cls)}">${mdi(t)}</div>`;
 }
 
 class ApiError extends Error {
@@ -96,13 +118,24 @@ class ApiError extends Error {
   }
 }
 
+// The sign-in token: `pr-review` opens the page with ?token=…; it is kept in this origin's
+// localStorage (per host and port) and sent with every API call.
+const TOKEN_KEY = 'pr-review:token';
+if (!EXPORT) {
+  const t = new URLSearchParams(location.search).get('token');
+  if (t) {
+    localStorage.setItem(TOKEN_KEY, t);
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
+}
+
 async function api(path, opts = {}) {
   if (EXPORT) return exportApi(path, opts);
   let res;
   try {
     res = await fetch(`/api${path}`, {
       method: opts.method ?? 'GET',
-      headers: opts.body ? { 'content-type': 'application/json' } : undefined,
+      headers: { 'x-pr-review-token': localStorage.getItem(TOKEN_KEY) ?? '', ...(opts.body ? { 'content-type': 'application/json' } : {}) },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
   } catch {
@@ -179,19 +212,28 @@ function langFor(path) {
   const lang = base === 'dockerfile' ? 'dockerfile' : base === 'makefile' ? 'makefile' : LANG_BY_EXT[base.split('.').pop()];
   return lang && hljs.getLanguage(lang) ? lang : null;
 }
+// Bidi controls and invisible characters in code are shown as visible markers, so the code
+// the reviewer reads is the code that merges (Trojan Source): format and zero-width
+// characters, Hangul fillers (valid in identifiers), and Unicode tag characters.
+const INVISIBLE = /[\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]/gu;
+const markInvisible = (html) =>
+  html.replace(INVISIBLE, (c) => {
+    const code = `U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+    return `<span class="uc" title="Invisible or text-direction character ${code}">⟦${code}⟧</span>`;
+  });
 function hl(code, lang) {
-  if (!lang || !code) return esc(code);
+  if (!lang || !code) return markInvisible(esc(code));
   try {
-    return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
+    return markInvisible(hljs.highlight(code, { language: lang, ignoreIllegals: true }).value);
   } catch {
-    return esc(code);
+    return markInvisible(esc(code));
   }
 }
 
 function githubLink(file, line) {
   const m = S.review?.meta;
   if (!m?.url || !m.headOid) return null;
-  return `https://github.com/${m.owner}/${m.repo}/blob/${m.headOid}/${file.split('/').map(encodeURIComponent).join('/')}${line ? `#L${line}` : ''}`;
+  return `https://github.com/${m.owner}/${m.repo}/blob/${m.headOid}/${file.split('/').map(encodeURIComponent).join('/')}${Number.isInteger(line) && line > 0 ? `#L${line}` : ''}`;
 }
 
 const COPY_ICON =
@@ -325,7 +367,8 @@ function linkOnce(el) {
 // ---------- routing & polling ----------
 
 function parseRoute() {
-  const m = /^#\/r\/([^/]+)(?:\/([^/]+))?/.exec(location.hash);
+  // Review ids are lowercase letters and digits; anything else in the hash is not a review.
+  const m = /^#\/r\/([a-z0-9]+)(?=\/|$)(?:\/([^/]+))?/.exec(location.hash);
   if (m) return { view: 'review', id: m[1], page: PAGES.some((p) => p.id === m[2]) ? m[2] : 'concepts' };
   return { view: 'home' };
 }
@@ -642,7 +685,7 @@ function renderTabs() {
           S.review.meta.number ? '<button type="button" class="quiet tab-action" data-check-updates>Check for new commits</button>' : ''
         }${
           readOnly() ? '' : `<button type="button" class="quiet tab-action danger" data-delete-review="${esc(S.review.id)}" title="Done reviewing? Deleting frees its checkout of the code.">Delete</button>`
-        }<button type="button" class="chat-toggle" data-open-panel="list" aria-pressed="${panelList}">Chat</button>`,
+        }${EXPORT ? '' : `<button type="button" class="chat-toggle" data-open-panel="list" aria-pressed="${panelList}">Chat</button>`}`,
     ),
   );
 }
@@ -954,13 +997,45 @@ const FINDING_TONE = { blocker: 'high', major: 'high', minor: 'medium', nit: 'lo
 // A finding as markdown, ready to paste as a PR review comment.
 const findingMarkdown = (f) =>
   [
-    `**${cap(f.severity)}: ${f.title}**`,
+    `**${cap(f.severity)}: ${plainMd(f.title)}**`,
     f.file ? `\`${f.file}${f.line ? `:${f.line}` : ''}\`${f.rule && f.rule !== 'general' ? ` (${f.rule})` : ''}` : '',
-    f.detail,
-    f.suggestion ? `**Suggested fix**\n\n${f.suggestion}` : '',
+    plainMd(f.detail),
+    f.suggestion ? `**Suggested fix**\n\n${plainMd(f.suggestion)}` : '',
   ]
     .filter(Boolean)
     .join('\n\n');
+
+const IMPROVEMENT_KIND = { design: 'Design', simplification: 'Simpler', reuse: 'Reuse', performance: 'Performance', robustness: 'Robustness', testing: 'Tests', api: 'API' };
+const EFFORT_TONE = { small: 'low', medium: 'medium', large: 'high' };
+// A suggested improvement as markdown, ready to paste as a PR review comment.
+const improvementMarkdown = (x) =>
+  [
+    `**Suggestion (${(IMPROVEMENT_KIND[x.kind] ?? cap(x.kind)).toLowerCase()}): ${plainMd(x.title)}**`,
+    x.files?.length ? x.files.map((p) => `\`${p}\``).join(', ') : '',
+    x.current ? `**Now:** ${plainMd(x.current)}` : '',
+    plainMd(x.proposal),
+    x.benefit ? `**Why:** ${plainMd(x.benefit)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+// Better designs and fixes that are not defects.
+function improvementsHtml(list) {
+  if (!list) return '<p class="empty">This review ran before design suggestions were added; run it again to get them.</p>';
+  if (!list.length) return '<p class="empty">No design changes suggested.</p>';
+  return `<ul class="risks findings">${list
+    .map(
+      (x) => `<li><span class="risk ${EFFORT_TONE[x.effort] ?? 'medium'}" title="Size of the change">${esc(cap(x.effort))}</span>
+        <div>
+          <p class="finding-title"><b>${mdi(x.title)}</b>${copyBtn(improvementMarkdown(x), 'suggestion as a PR comment')}</p>
+          <p class="files">${(x.files ?? []).map((p) => fileChip(p)).join('')}<span class="rule" translate="no">${esc(IMPROVEMENT_KIND[x.kind] ?? x.kind)}</span></p>
+          ${x.current ? `<div class="md prose"><p class="example-label">Now</p>${md(x.current)}</div>` : ''}
+          <div class="example"><p class="example-label">Better</p><div class="md">${md(x.proposal)}</div></div>
+          ${x.benefit ? `<div class="md prose"><p class="example-label">Why it is better</p>${md(x.benefit)}</div>` : ''}
+        </div></li>`,
+    )
+    .join('')}</ul>`;
+}
 
 function renderCodeReview() {
   const r = S.review;
@@ -1004,11 +1079,21 @@ function reviewIntroHtml() {
   }
   return `<section class="page reading" aria-labelledby="h-cr"><div class="cta">
     <h2 id="h-cr">Code review</h2>
-    <p>The agent goes through every skill and rules file below, reads the ones that apply to this PR in full, and checks the code against them. It reports each problem with its file, line, the rule it breaks and a suggested fix. It runs only when you ask.</p>
+    <p>The agent goes through every skill and rules file below, reads the ones that apply to this PR in full, and checks the code against them. It reports each problem with its file, line, the rule it breaks and the code that fixes it, and suggests better designs: code to reuse, simpler or sturdier approaches, missing tests. It runs only when you ask.</p>
     <p class="sub">The skills come from this repo and from this machine (<code>~/.agents/skills</code>, <code>~/.claude/skills</code>, <code>~/.omp/agent/skills</code>), so two people can get different reviews of the same PR.</p>
     ${found}
     ${runSectionBtn('review', 'Run code review', 'primary')}
   </div></section>`;
+}
+
+// Changed files whose diff the code review's agent was not shown (generated-looking path,
+// binary, or over the size limit). The prompt tells it to read them; this says so here too.
+function notShownNote(list) {
+  if (!list?.length) return '';
+  const WHY = { generated: 'looks generated', binary: 'binary', size: 'too large for the prompt' };
+  return `<details class="skill-list"><summary>The agent was not shown the changes of ${plural(list.length, 'file')} in the diff; it was told to read them from the checkout</summary><ul>${list
+    .map((o) => `<li><code translate="no">${esc(o.path)}</code> <span class="sub">${esc(WHY[o.why] ?? o.why)}</span></li>`)
+    .join('')}</ul></details>`;
 }
 
 function reviewResultHtml(t) {
@@ -1020,6 +1105,7 @@ function reviewResultHtml(t) {
     <section class="page reading" aria-labelledby="h-cr">
       <h2 id="h-cr">Code review</h2>
       <div class="risk-line"><span class="risk ${tone}">${esc(verdict)}</span><div class="md">${md(d.summary)}</div></div>
+      ${notShownNote(t.notShown)}
     </section>
     <section class="page reading" aria-labelledby="h-find">
       <h2 id="h-find">Findings</h2>
@@ -1040,6 +1126,11 @@ function reviewResultHtml(t) {
               .join('')}</ul>`
           : '<p class="empty">No problems found against the skills and rules checked.</p>'
       }
+    </section>
+    <section class="page reading" aria-labelledby="h-better">
+      <h2 id="h-better">Better design</h2>
+      <p class="sub">Not problems: ways the PR could do the same thing better. The badge is the size of the change.</p>
+      ${improvementsHtml(d.improvements)}
     </section>
     <section class="page reading" aria-labelledby="h-skills">
       <h2 id="h-skills">Skills checked</h2>
@@ -1131,7 +1222,7 @@ function renderDrawer() {
   let fresh = false;
   if ($drawer.dataset.view !== viewId) {
     $drawer.dataset.view = viewId;
-    $drawer.replaceChildren(h(`${drawerHead(panelTitle(dr), dr.kind !== 'list')}<div class="drawer-body"></div>${composerHtml(dr, key)}`));
+    $drawer.replaceChildren(h(`${drawerHead(panelTitle(dr), dr.kind !== 'list' && !EXPORT)}<div class="drawer-body"></div>${EXPORT ? '' : composerHtml(dr, key)}`));
     fresh = true;
   }
   const body = $drawer.querySelector('.drawer-body');
@@ -1145,6 +1236,7 @@ function renderDrawer() {
   const msgs = th?.messages ?? [];
   const last = msgs[msgs.length - 1];
   linkOnce(region(body, 'thread', `${msgs.length}|${sigOf(last)}|${termSig}`, () => threadHtml(dr, th)));
+  loadChatImages(body);
   const prev = Number(body.dataset.count || 0);
   body.dataset.count = String(msgs.length);
   if ((fresh && dr.kind === 'chat') || (S.ui.scrollThread && msgs.length > prev)) {
@@ -1176,8 +1268,79 @@ function composerHtml(dr, key) {
   return `<form class="chat-form" data-thread="${esc(key ?? '')}">
     <label for="chat-q">${esc(label)}</label>
     <textarea id="chat-q" name="q" rows="2" required></textarea>
-    <div class="chat-actions"><p class="hint">Select text to quote it. ⌘ Enter sends.</p><button type="submit" class="primary">Send</button></div>
+    <div class="chat-images" hidden></div>
+    <div class="chat-actions"><p class="hint">Select text to quote it. Paste or drop an image (up to 3). ⌘ Enter sends.</p><button type="submit" class="primary">Send</button></div>
   </form>`;
+}
+
+// Images pasted or dropped into a composer, sent with its next message.
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const MAX_IMAGES = 3;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+function addImages(form, files) {
+  const imgs = (form.images ??= []);
+  for (const file of files) {
+    if (imgs.length >= MAX_IMAGES) return toast(`Attach at most ${MAX_IMAGES} images to one message.`, 'error');
+    if (file.size > MAX_IMAGE_BYTES) {
+      toast('Each image must be 4 MB or smaller.', 'error');
+      continue;
+    }
+    const entry = { type: file.type, url: '' };
+    imgs.push(entry);
+    const reader = new FileReader();
+    reader.onload = () => {
+      entry.url = reader.result;
+      renderComposerImages(form);
+    };
+    reader.readAsDataURL(file);
+  }
+}
+function renderComposerImages(form) {
+  const imgs = form.images ?? [];
+  const tray = form.querySelector('.chat-images');
+  tray.hidden = !imgs.length;
+  tray.replaceChildren(
+    h(
+      imgs
+        .map((img, i) => `<span class="chat-thumb">${img.url ? `<img src="${esc(img.url)}" alt="Pasted image ${i + 1}">` : ''}<button type="button" class="quiet" data-remove-image="${i}" aria-label="Remove image ${i + 1}">×</button></span>`)
+        .join(''),
+    ),
+  );
+  // A message may be only images: the text box is then optional.
+  form.q.required = !form.replyQuote && !imgs.length;
+}
+const chatImageFiles = (items) => [...(items ?? [])].filter((i) => i.kind === 'file' && IMAGE_TYPES.includes(i.type)).map((i) => i.getAsFile());
+document.addEventListener('paste', (ev) => {
+  const form = ev.target.closest?.('form.chat-form');
+  const files = form ? chatImageFiles(ev.clipboardData?.items) : [];
+  if (!files.length) return;
+  ev.preventDefault();
+  addImages(form, files);
+});
+document.addEventListener('dragover', (ev) => {
+  if (ev.target.closest?.('form.chat-form') && [...(ev.dataTransfer?.items ?? [])].some((i) => i.kind === 'file')) ev.preventDefault();
+});
+document.addEventListener('drop', (ev) => {
+  const form = ev.target.closest?.('form.chat-form');
+  const files = form ? chatImageFiles(ev.dataTransfer?.items) : [];
+  if (!files.length) return;
+  ev.preventDefault();
+  addImages(form, files);
+});
+
+// Pasted images in a conversation: fetched through the API (it needs the sign-in header)
+// and shown as data: URLs, cached per image.
+const imageUrls = new Map();
+function loadChatImages(root) {
+  for (const img of root.querySelectorAll('img[data-chat-image]:not([src])')) {
+    const name = img.dataset.chatImage;
+    const url = imageUrls.get(name) ?? api(`/reviews/${S.review.id}/images/${encodeURIComponent(name)}`).then((r) => r.url);
+    imageUrls.set(name, url);
+    Promise.resolve(url).then(
+      (u) => img.setAttribute('src', u),
+      () => img.replaceWith(h('<span class="sub">(image no longer stored)</span>')),
+    );
+  }
 }
 
 const runMeta = (t, retryAttr) =>
@@ -1195,11 +1358,12 @@ function threadHtml(dr, th) {
     if (m.role === 'user') {
       return `<li class="msg user"><p class="who">You</p>
         ${m.quote ? `<blockquote class="quote"><p>${esc(m.quote)}</p>${m.where ? `<footer>${esc(m.where)}</footer>` : ''}</blockquote>` : ''}
+        ${m.images?.length ? `<div class="msg-images">${m.images.map((n, j) => `<img data-chat-image="${esc(n)}" alt="Pasted image ${j + 1}">`).join('')}</div>` : ''}
         ${m.text ? `<p class="ask">${esc(m.text)}</p>` : ''}</li>`;
     }
     const retry = i === msgs.length - 1 ? `<button type="button" data-chat-retry="${esc(th.key)}">Run again</button>` : '';
     const state = taskState(m, { label: 'Reading the code to answer…', retry });
-    return `<li class="msg agent"><p class="who">Agent${m.status === 'done' ? copyBtn(m.data.answer, 'answer') : ''}</p>${
+    return `<li class="msg agent"><p class="who">Agent${m.status === 'done' ? copyBtn(plainMd(m.data.answer), 'answer') : ''}</p>${
       state ?? `<div class="md">${md(m.data.answer)}</div>${relatedList(m.data.related)}${costText(m) ? `<p class="run-meta">${costText(m)}</p>` : ''}`
     }</li>`;
   });
@@ -1364,8 +1528,8 @@ function linesTable(lines) {
     ${lines
       .map(
         (l) => `<tr class="${esc(l.side)}">
-          <td class="ln"><span class="sr-only">${sideLabel[l.side] ?? ''} </span><span aria-hidden="true">${l.side === 'old' ? '−' : l.side === 'new' ? '+' : ''}</span>${l.line_no ?? ''}</td>
-          <td><code translate="no">${esc(String(l.code ?? '').trim())}</code></td>
+          <td class="ln"><span class="sr-only">${sideLabel[l.side] ?? ''} </span><span aria-hidden="true">${l.side === 'old' ? '−' : l.side === 'new' ? '+' : ''}</span>${esc(l.line_no ?? '')}</td>
+          <td><code translate="no">${markInvisible(esc(String(l.code ?? '').trim()))}</code></td>
           <td class="explain">${mdi(l.explanation)}</td>
           <td>${outBlock(l.example_output, l.side)}</td></tr>`,
       )
@@ -1632,11 +1796,12 @@ function renderDiffTool(src) {
   const collapsed = collapsedSet(src);
   const hid = `h-diff-${src.name}`;
   const s = S.review.since;
+  const ask = readOnly() ? '' : 'Select any code to ask about it. ';
   const sub = src.main
-    ? `Select any code to ask about it. Each file starts with a note per change; “Line N” jumps to its code.${
-        src.notes ? '' : ' “Explain the changes” above fills those notes with examples.'
+    ? `${ask}Each file starts with a note per change; “Line N” jumps to its code.${
+        src.notes || readOnly() ? '' : ' “Explain the changes” above fills those notes with examples.'
       }${rank.size ? ' Files are in review order.' : ''}`
-    : `Only what changed between <code>${short(s.fromOid)}</code> and <code>${short(s.toOid)}</code>. Select any text to ask about it.`;
+    : `Only what changed between <code>${short(s.fromOid)}</code> and <code>${short(s.toOid)}</code>.${readOnly() ? '' : ' Select any text to ask about it.'}`;
   return `
     <section class="page wide diff-tool" data-src="${src.name}" aria-labelledby="${hid}">
       <div class="diff-head">
@@ -1803,7 +1968,7 @@ function noteHtml(id, src, deep) {
   const parts = [
     `<div class="note-head"><p class="note-summary"><button type="button" class="link" data-jump-block="${id}" aria-label="Go to the code of the change at line ${start}">Line ${start}</button> ${head}</p>`,
   ];
-  if (src.main) {
+  if (src.main && !readOnly()) {
     const where = esc(blockLabel(id));
     const deepBtn = !deep
       ? `<button type="button" class="quiet" data-explain-block="${id}" aria-label="Explain line by line: change at ${where}">Explain line by line</button>`
@@ -2037,7 +2202,7 @@ $reply.addEventListener('click', () => {
 // The quote a composer message replies to, shown above its text box until sent or removed.
 function setReplyQuote(form, s) {
   form.replyQuote = s && { quote: s.quote, where: s.where, surrounding: s.surrounding };
-  form.q.required = !s;
+  form.q.required = !s && !form.images?.length;
   form.querySelector('.reply-quote')?.remove();
   if (!s) return;
   form.querySelector('label').after(
@@ -2125,9 +2290,10 @@ async function act(fn) {
 
 document.addEventListener('click', (ev) => {
   const t = ev.target.closest(
-    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear],[data-save-root],[data-restore-review]',
+    'button[data-term],[data-term-retry],[data-close-drawer],[data-run-section],[data-explain-block],[data-ask-block],[data-file-jump],[data-toggle-file],[data-diff-mode],[data-collapse-all],[data-expand-all],[data-expand],[data-delete-review],[data-open-panel],[data-sel-retry],[data-chat-retry],[data-ask-close],[data-reload-home],[data-update-review],[data-check-updates],[data-since-retry],[data-dismiss-update],[data-copy],[data-copy-pre],[data-jump-block],[data-reply-clear],[data-remove-image],[data-save-root],[data-restore-review]',
   );
-  if (!t) return;
+  // Controls are the app's own; a diagram's labels (agent-written) never act as one.
+  if (!t || t.closest('svg')) return;
   const d = t.dataset;
   const id = S.review?.id;
   if (d.copy !== undefined) return copyText(d.copy, t);
@@ -2136,7 +2302,14 @@ document.addEventListener('click', (ev) => {
     setReplyQuote(form, null);
     return form.q.focus();
   }
-  if (d.copyPre !== undefined) return copyText(t.parentElement.querySelector('pre').textContent, t);
+  if (d.removeImage !== undefined) {
+    const form = t.closest('form.chat-form');
+    form.images.splice(Number(d.removeImage), 1);
+    renderComposerImages(form);
+    return form.q.focus();
+  }
+  // innerText: only what is visible gets copied.
+  if (d.copyPre !== undefined) return copyText(t.parentElement.querySelector('pre').innerText, t);
   if (d.term !== undefined) return S.review?.status === 'ready' && openTerm(d.term);
   if (d.closeDrawer !== undefined) return closeDrawer();
   if (d.askClose !== undefined) return hideAsk({ restoreFocus: true });
@@ -2193,21 +2366,21 @@ document.addEventListener('click', (ev) => {
   }
   if (d.selRetry) {
     return act(async () => {
-      await api(`/reviews/${id}/selections/${d.selRetry}/retry`, { method: 'POST', body: {} });
+      await api(`/reviews/${id}/selections/${encodeURIComponent(d.selRetry)}/retry`, { method: 'POST', body: {} });
       await refresh();
     });
   }
   if (d.runSection) {
     t.disabled = true;
     return act(async () => {
-      await api(`/reviews/${id}/sections/${d.runSection}/run`, { method: 'POST', body: {} });
+      await api(`/reviews/${id}/sections/${encodeURIComponent(d.runSection)}/run`, { method: 'POST', body: {} });
       await refresh();
     });
   }
   if (d.explainBlock) {
     t.disabled = true;
     return act(async () => {
-      await api(`/reviews/${id}/blocks/${d.explainBlock}`, { method: 'POST', body: { retry: !!d.retry } });
+      await api(`/reviews/${id}/blocks/${encodeURIComponent(d.explainBlock)}`, { method: 'POST', body: { retry: !!d.retry } });
       await refresh();
     });
   }
@@ -2251,7 +2424,7 @@ document.addEventListener('click', (ev) => {
     const rid = d.restoreReview;
     t.disabled = true;
     return act(async () => {
-      await api(`/reviews/${rid}/restore`, { method: 'POST', body: {} });
+      await api(`/reviews/${encodeURIComponent(rid)}/restore`, { method: 'POST', body: {} });
       S.ui.restoring = rid;
       // The review page shows the progress and the result.
       if (S.route.view === 'review' && S.route.id === rid) await refresh();
@@ -2265,7 +2438,7 @@ document.addEventListener('click', (ev) => {
       const bytes = (await api('/disk').catch(() => null))?.reviews?.[rid];
       const frees = bytes ? `frees ${fmtBytes(bytes)}: its checkout of the PR's code and its agent sessions` : "frees its checkout of the PR's code and its agent sessions";
       if (!confirm(`Delete “${title}”?\n\nThis ${frees}, and stops its agents. Its pages, chats and cost stay readable under “Deleted reviews”.`)) return;
-      await api(`/reviews/${rid}`, { method: 'DELETE' });
+      await api(`/reviews/${encodeURIComponent(rid)}`, { method: 'DELETE' });
       toast(`Deleted “${title}”${bytes ? `, freeing ${fmtBytes(bytes)}` : ''}. It is kept under “Deleted reviews”.`);
       if (S.route.view === 'review') {
         location.hash = '#/';
@@ -2309,11 +2482,12 @@ document.addEventListener('keydown', (ev) => {
 
 document.addEventListener('submit', async (ev) => {
   const form = ev.target.closest('form.chat-form');
-  if (!form) return;
+  if (!form || form.closest('svg')) return;
   ev.preventDefault();
   const question = form.q.value.trim();
   const quoted = form.replyQuote;
-  if (!question && !quoted) return form.q.focus();
+  const images = (form.images ?? []).filter((img) => img.url).map((img) => ({ type: img.type, data: img.url.slice(img.url.indexOf(',') + 1) }));
+  if (!question && !quoted && !images.length) return form.q.focus();
   const btn = form.querySelector('button[type="submit"]');
   btn.disabled = true;
   btn.dataset.sending = '1';
@@ -2321,9 +2495,11 @@ document.addEventListener('submit', async (ev) => {
   try {
     const { thread } = await api(`/reviews/${S.review.id}/chats`, {
       method: 'POST',
-      body: { thread: form.dataset.thread || undefined, question, ...quoted },
+      body: { thread: form.dataset.thread || undefined, question, ...quoted, ...(images.length ? { images } : {}) },
     });
     form.q.value = '';
+    form.images = [];
+    renderComposerImages(form);
     setReplyQuote(form, null);
     S.ui.scrollThread = true;
     await refresh();

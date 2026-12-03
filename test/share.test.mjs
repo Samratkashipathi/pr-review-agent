@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildExport, exportName } from '../lib/export.mjs';
+import { homedir } from 'node:os';
+import { buildExport, exportCopy, exportName } from '../lib/export.mjs';
 import { compareVersions, installSpec, latestTag } from '../lib/update.mjs';
 
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -12,21 +13,43 @@ const review = {
   rev: 3,
   meta: { title: 'Fix </script><script>alert(1)</script> & stuff', owner: 'acme', repo: 'shop', number: 42 },
   input: { engine: 'omp', repoPath: '/Users/me/secret-path' },
-  workspace: { kind: 'worktree', path: '/Users/me/.pr-review-agent/worktrees/r1' },
+  workspace: { kind: 'worktree', path: '/Users/me/.pr-review-agent/worktrees/r1', gitDir: '/Users/me/code/shop' },
+  // Failed git runs quote their -C path; those messages are kept on the review.
+  restore: { status: 'error', error: 'git -C /Users/me/code/shop fetch… exited 128:\nfatal: no access' },
+  update: { status: 'error', error: 'git -C /Users/me/.pr-review-agent/worktrees/r1 checkout… exited 1' },
   log: [{ msg: 'local detail' }],
   sections: { overview: { status: 'done', data: { summary: 'Ends a script tag: </script>' } } },
+  chats: { 'chat:C1': { key: 'chat:C1', messages: [{ role: 'user', text: 'private question' }] } },
+  chatSeq: 1,
+  selections: { S1: { question: 'private code question' } },
+  selSeq: 1,
 };
 
 test('export embeds review text inertly and leaves out local paths', async () => {
   const html = await buildExport({ publicDir: PUBLIC, review, version: '0.2.0' });
   // The only literal closing script tags are the three the template writes.
   assert.equal(html.match(/<\/script>/g).length, 3);
-  assert.ok(!html.includes('/Users/me'), 'local paths must not leave the machine');
+  assert.ok(!html.includes('/Users/me'), 'local paths must not leave the machine, not even inside error messages');
+  assert.match(html, /<meta http-equiv="Content-Security-Policy" content="[^"]*img-src data:;/, 'no remote images: agent markdown cannot beacon');
   assert.ok(!html.includes('local detail'), 'the server log is dropped');
   const json = JSON.parse(/<script type="application\/json" id="pr-review-export">([\s\S]*?)<\/script>/.exec(html)[1]);
+  assert.ok(!html.includes('private question') && !html.includes('private code question'), 'conversations are left out');
   assert.equal(json.review.sections.overview.data.summary, 'Ends a script tag: </script>');
   assert.ok(!/(src|href)="\/|url\('\//.test(html), 'no reference back to the local server');
   assert.match(html, /<title>Fix &lt;\/script&gt;/);
+});
+
+test('the export scrubs the home folder as a whole path, and never the PR diff', () => {
+  const home = homedir();
+  const copy = exportCopy({
+    meta: {},
+    input: {},
+    workspace: null,
+    update: { error: `git -C ${home}/code/x fetch failed; ${home}fs is another folder` },
+    diff: { files: [{ path: 'a', hunks: [{ lines: [{ s: `const p = '${home}/code'` }] }] }] },
+  });
+  assert.equal(copy.update.error, `git -C ~/code/x fetch failed; ${home}fs is another folder`);
+  assert.equal(copy.diff.files[0].hunks[0].lines[0].s, `const p = '${home}/code'`);
 });
 
 test('export file names are safe', () => {

@@ -1,0 +1,5 @@
+# omp settings overlay for every review run (passed with --config; see lib/agent.mjs).
+# The read tool reads files only: no web URLs, so agent output steered by a PR cannot
+# carry data off the machine through a fetch.
+fetch:
+  enabled: false

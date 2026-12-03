@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // PR Review Agent: local web UI that explains a pull request using a headless
 // coding agent (omp or Claude Code) running read-only against the PR checkout.
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFile, chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ENGINES, runAgent } from './lib/agent.mjs';
-import { findBlock, parseDiff, pickLines } from './lib/diff.mjs';
+import { findBlock, formatDiffForPrompt, parseDiff, pickLines } from './lib/diff.mjs';
 import {
   blockTask,
   changesTask,
@@ -39,12 +39,45 @@ const REVIEWS = join(HOME, 'reviews');
 const SESSIONS = join(HOME, 'sessions');
 // Append-only log of every agent run and what it cost; never rewritten or pruned.
 const SPEND_LOG = join(HOME, 'spend.jsonl');
+// Images the reviewer pastes into chats, per review; kept with the review's chats.
+const UPLOADS = join(HOME, 'uploads');
+// Where `pr-review open` finds the running server: { port, pid }.
+const SERVER_FILE = join(HOME, 'server.json');
 const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 // An explicitly chosen port must be free; otherwise the first free one from 4477 is used.
 const PORT_EXPLICIT = !!process.env.PORT;
 let port = Number(process.env.PORT || 4477);
 // Repositories folder (local clones are reused from it) and preferred agent.
 const settings = await loadSettings(HOME);
+// The data folder holds PR code, agent output and the sign-in token: this user only.
+await mkdir(HOME, { recursive: true, mode: 0o700 });
+await chmod(HOME, 0o700);
+// Where every agent process runs: an empty folder of ours. The PR's checkout is a path the
+// agent reads, never its working directory, so the PR's files are not its project config.
+const EMPTY_CWD = join(HOME, 'empty');
+await mkdir(EMPTY_CWD, { recursive: true, mode: 0o700 });
+
+// Any local process or OS user can reach the port, so the API answers only requests that
+// carry this secret in the x-pr-review-token header. It lives in <home>/token (0600).
+// `pr-review` opens the page with ?token=…; the page keeps it in localStorage, which is
+// per origin (host and port), unlike cookies, which every 127.0.0.1 port would receive.
+// A custom header also makes cross-site requests need a CORS preflight, which fails.
+const TOKEN = await loadToken();
+async function loadToken() {
+  const file = join(HOME, 'token');
+  let token = existsSync(file) ? (await readFile(file, 'utf8')).trim() : '';
+  if (!/^[\w-]{32,}$/.test(token)) {
+    token = randomBytes(32).toString('base64url');
+    await writeFile(file, `${token}\n`, { mode: 0o600 });
+  }
+  await chmod(file, 0o600);
+  return token;
+}
+function signedIn(req) {
+  const given = Buffer.from(String(req.headers['x-pr-review-token'] ?? ''));
+  const want = Buffer.from(TOKEN);
+  return given.length === want.length && timingSafeEqual(given, want);
+}
 let update = null;
 
 // The agent new reviews use: the preferred one if installed, else the first installed.
@@ -142,27 +175,60 @@ function log(review, msg) {
   save(review);
 }
 
-function agentCwd(review) {
+// The PR's checkout, when the review has one; agents read it but never run in it.
+function codeDir(review) {
   const p = review.workspace?.path;
-  return p && !review.workspace.missing && existsSync(p) ? p : tmpdir();
+  return p && !review.workspace.missing && existsSync(p) ? p : null;
 }
 
-// Per-review abort handles; deleting a review kills its running agents.
+// Per-review abort handles; deleting a review kills its running agents. A deleted review
+// only ever hands out an aborted signal, so work that was already on its way (a loading
+// PR, an update) cannot start agents after the delete.
 const aborts = new Map();
 function abortSignal(review) {
+  if (review.deletedAt) return AbortSignal.abort();
   if (!aborts.has(review.id)) aborts.set(review.id, new AbortController());
   return aborts.get(review.id).signal;
 }
 
 const sessionDir = (review) => join(SESSIONS, review.id);
 const threadSession = (review, key) => join(sessionDir(review), `thread-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.jsonl`);
+const uploadDir = (review) => join(UPLOADS, review.id);
 
-const catalogFor = (review) => skillCatalog({ cwd: agentCwd(review), changedPaths: review.diff.files.map((f) => f.path) });
+// Pasted chat images: a few per message, each a real PNG/JPEG/GIF/WebP (checked by its
+// first bytes, not by the type the browser claims), stored under a random name.
+const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+const IMAGE_NAME = /^[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
+const MAX_IMAGES = 3;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const looksLike = {
+  png: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+  jpg: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  gif: (b) => /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1')),
+  webp: (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
+};
+async function saveImages(review, images) {
+  if (images === undefined) return [];
+  if (!Array.isArray(images) || images.length > MAX_IMAGES) throw httpError(400, `Attach at most ${MAX_IMAGES} images to one message.`);
+  const files = images.map((img) => {
+    const ext = IMAGE_TYPES[img?.type];
+    const buf = typeof img?.data === 'string' ? Buffer.from(img.data, 'base64') : null;
+    if (!ext || !buf?.length || !looksLike[ext](buf)) throw httpError(400, 'Images must be PNG, JPEG, GIF or WebP.');
+    if (buf.length > MAX_IMAGE_BYTES) throw httpError(413, 'Each image must be 4 MB or smaller.');
+    return { name: `${randomBytes(8).toString('hex')}.${ext}`, buf };
+  });
+  if (!files.length) return [];
+  await mkdir(uploadDir(review), { recursive: true, mode: 0o700 });
+  for (const f of files) await writeFile(join(uploadDir(review), f.name), f.buf, { mode: 0o600 });
+  return files.map((f) => f.name);
+}
+
+const catalogFor = (review) => skillCatalog({ cwd: codeDir(review) ?? EMPTY_CWD, changedPaths: review.diff.files.map((f) => f.path) });
 
 // Runs one agent task and records its lifecycle in `slot` (a task object
 // living inside `review`): queued → running → done | error. `thread` is the session
 // file a conversation keeps across follow-ups.
-async function runTask(review, slot, { task, schema, skills = false, thread, spend }) {
+async function runTask(review, slot, { task, schema, skills = false, thread, readDirs, spend }) {
   Object.assign(slot, { status: 'queued', queuedAt: Date.now(), startedAt: null, finishedAt: null, error: null, data: null });
   save(review);
   let res = null;
@@ -171,11 +237,13 @@ async function runTask(review, slot, { task, schema, skills = false, thread, spe
     res = await runAgent({
       engine: review.input.engine,
       model: review.input.model,
-      cwd: agentCwd(review),
+      cwd: EMPTY_CWD,
+      codeDir: codeDir(review),
       context: sharedContext(review),
       task: await task,
       schema,
       skills,
+      readDirs,
       sessions: { dir: sessionDir(review), thread },
       signal: abortSignal(review),
       onStart: () => {
@@ -201,6 +269,8 @@ async function runTask(review, slot, { task, schema, skills = false, thread, spe
 function runSection(review, name) {
   const s = SECTIONS[name];
   const slot = (review.sections[name] = { headOid: review.meta.headOid });
+  // The code review says which changed files the agent was not shown in the diff.
+  if (name === 'review') slot.notShown = formatDiffForPrompt(review.diff).omitted;
   return runTask(review, slot, { task: s.task(review), schema: SCHEMAS[name], skills: !!s.skills, spend: { part: name === 'review' ? 'review' : 'pages', key: name } });
 }
 
@@ -306,6 +376,9 @@ async function updateReview(review) {
     for (const s of Object.values(review.selections ?? {})) s.headOid ??= fromOid;
     const diff = parseDiff(next.fullText);
     const sinceDiff = parseDiff(await next.sinceText(diff.files.flatMap((f) => [f.path, f.oldPath])));
+    if (review.deletedAt) throw new Error('The review was deleted during the update.');
+    // Only now, with everything computed, does the checkout move to the new head.
+    await next.checkout();
     ws.mergeBase = next.meta.mergeBase;
     review.meta = next.meta;
     review.diff = diff;
@@ -419,6 +492,12 @@ function createReview({ input, repoPath, engine, model }) {
       });
       review.meta = meta;
       review.workspace = workspace;
+      // Deleted while the PR was loading: remove the checkout that loading just made.
+      if (review.deletedAt) {
+        await removeWorkspace(workspace);
+        if (workspace) workspace.missing = true;
+        throw new Error('Deleted while the pull request was loading.');
+      }
       review.diff = parseDiff(diffText);
       if (!review.diff.files.length) throw new Error('The diff has no file changes.');
       review.status = 'ready';
@@ -483,7 +562,8 @@ async function readBody(req) {
 }
 
 // Only this machine's browser may talk to the server: the Host check blocks DNS
-// rebinding, the Origin check blocks other sites posting to localhost.
+// rebinding, the Origin check blocks other sites posting to it, and the sign-in cookie
+// (see TOKEN) keeps other local processes and users out of the API.
 const allowedHosts = () => new Set([`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]);
 function checkOrigin(req) {
   const hosts = allowedHosts();
@@ -555,6 +635,7 @@ async function route(req, res) {
     if (req.method !== 'GET' && req.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
     return serveStatic(res, url.pathname);
   }
+  if (!signedIn(req)) throw httpError(401, 'This page is not signed in. Run `pr-review open` (in a checkout: `npm run open`) to open it signed in, or open the link pr-review printed when it started.');
   const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
   const [, resource, id, sub, arg, action] = parts;
   const method = req.method;
@@ -639,6 +720,7 @@ async function route(req, res) {
   // the next run, and conversations replay their stored history until then.
   if (sub === 'restore' && method === 'POST') {
     if (!review.deletedAt || isBusy(review.restore)) return send(res, 200, { ok: true });
+    if (!review.diff) throw httpError(409, 'This review was deleted before its pull request finished loading. Start a new review of the PR.');
     restoreReview(review);
     return send(res, 202, { ok: true });
   }
@@ -740,8 +822,9 @@ async function route(req, res) {
     return send(res, 202, { ok: true });
   }
 
-  // POST /api/reviews/:id/chats {thread?, question, quote?, where?, surrounding?}
+  // POST /api/reviews/:id/chats {thread?, question, quote?, where?, surrounding?, images?}
   // `thread` is an existing key, "term:<term>" or "sel:<id>"; without it a new chat starts.
+  // `images`: [{ type, data (base64) }] pasted into the message.
   if (sub === 'chats' && method === 'POST' && !arg) {
     requireReady(review);
     const body = await readBody(req);
@@ -754,10 +837,12 @@ async function route(req, res) {
       surrounding: text(body.surrounding, 3000),
       at: Date.now(),
     };
-    if (!msg.text && !msg.quote) throw httpError(400, 'Type a question or select some text to ask about.');
+    if (!msg.text && !msg.quote && !body.images?.length) throw httpError(400, 'Type a question, paste an image or select some text to ask about.');
     const thread = getThread(review, typeof body.thread === 'string' ? body.thread : '');
     const last = thread.messages[thread.messages.length - 1];
     if (isBusy(last)) throw httpError(409, 'Wait for the current answer before asking the next question.');
+    const images = await saveImages(review, body.images);
+    if (images.length) msg.images = images;
     const slot = { role: 'assistant' };
     thread.messages.push(msg, slot);
     thread.updatedAt = Date.now();
@@ -776,6 +861,16 @@ async function route(req, res) {
     return send(res, 202, { ok: true });
   }
 
+  // GET /api/reviews/:id/images/:name: a pasted chat image, as a data: URL for <img>
+  // (the page's API calls carry the sign-in header; a plain <img src> could not).
+  if (sub === 'images' && method === 'GET' && arg) {
+    if (!IMAGE_NAME.test(arg)) throw httpError(404, 'Unknown image.');
+    const file = join(uploadDir(review), arg);
+    if (!existsSync(file)) throw httpError(404, 'This image is no longer stored.');
+    const type = Object.keys(IMAGE_TYPES).find((t) => arg.endsWith(`.${IMAGE_TYPES[t]}`));
+    return send(res, 200, { url: `data:${type};base64,${(await readFile(file)).toString('base64')}` });
+  }
+
   throw httpError(404, 'Unknown endpoint.');
 }
 
@@ -784,7 +879,8 @@ async function route(req, res) {
 function runChat(review, thread, slot) {
   const file = threadSession(review, thread.key);
   const resumed = review.input.engine === 'omp' && existsSync(file);
-  return runTask(review, slot, { task: chatTask(review, thread, { resumed }), schema: SCHEMAS.chat, thread: file, spend: { part: 'chats', key: thread.key } });
+  const task = chatTask(review, thread, { resumed, imageDir: uploadDir(review) });
+  return runTask(review, slot, { task, schema: SCHEMAS.chat, thread: file, readDirs: [uploadDir(review)], spend: { part: 'chats', key: thread.key } });
 }
 
 // Returns the thread for `key`, creating it when the key names something that exists.
@@ -823,10 +919,15 @@ export const ready = new Promise((resolve) => {
     process.exit(1);
   });
   server.on('listening', () => {
-    const url = `http://localhost:${port}`;
+    // 127.0.0.1, not localhost: the server listens on IPv4 only, and another local user
+    // could listen on [::1] at the same port and answer "localhost".
+    const url = `http://127.0.0.1:${port}/?token=${TOKEN}`;
     const engine = defaultEngine();
     console.log(`PR Review Agent ${PKG.version} → ${url}`);
     console.log(`  agent: ${engine || 'none installed (run: pr-review doctor)'}, repositories: ${settings.reposRoot}, data: ${HOME}`);
+    console.log('  Lost the link, or a tab says it is not signed in? Run: pr-review open');
+    // `pr-review open` finds this server (and its link) through this file.
+    writeFileSync(SERVER_FILE, JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
     checkForUpdate({ home: HOME, current: PKG.version, repoUrl: PKG.repository?.url }).then((u) => {
       update = u;
       if (u?.newer) console.log(`  update available: ${u.current} → ${u.latest}. Run: ${u.install}`);
@@ -842,6 +943,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     server.close();
     for (const c of aborts.values()) c.abort();
     await flushSaves();
+    rmSync(SERVER_FILE, { force: true });
     process.exit(0);
   });
 }

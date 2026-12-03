@@ -8,6 +8,7 @@
   "repository": { "type": "git", "url": "git+ssh://git@github.com/Samratkashipathi/pr-review-agent.git" },
   "scripts": {
     "start": "node server.mjs",
+    "open": "node bin/pr-review.mjs open",
     "test": "node --test 'test/*.test.mjs'"
   },
   "engines": { "node": ">=20" }

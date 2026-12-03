@@ -561,3 +561,12 @@ tbody.blk { scroll-margin-top: calc(var(--chrome-h) + 16px); }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
   .spinner { border-top-color: var(--pencil); }
 }
+/* An invisible or text-direction character in code, made visible. */
+.uc { color: var(--old); font-size: 0.85em; outline: 1px dashed currentColor; }
+/* Images pasted into a chat: thumbnails in the composer, then in the conversation. */
+.chat-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.chat-thumb { position: relative; display: inline-flex; }
+.chat-thumb img { max-height: 72px; max-width: 120px; border: 1px solid var(--rule-strong); border-radius: 4px; }
+.chat-thumb button { position: absolute; top: -8px; right: -8px; min-height: 0; padding: 0 6px; line-height: 1.4; background: var(--ink-2); border-radius: 999px; }
+.msg-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0; }
+.msg-images img { max-width: 100%; max-height: 240px; border: 1px solid var(--rule); border-radius: 4px; }
