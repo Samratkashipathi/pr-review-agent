@@ -1,18 +1,50 @@
 # PR Review Agent
 
-Local web UI that explains a GitHub pull request using your own `omp` or Claude Code sign-in. Runs on your machine; nothing is hosted.
+Local web UI that explains a GitHub pull request using your own `omp` or Claude Code sign-in. Runs on your machine; nothing is hosted and no keys are shared.
 
-## Install
+For each PR it explains the change in plain words, draws how the code path flows before and after, walks the diff file by file, and (on request) runs a code review against your repo's and your own agent skills. Every agent run is read-only and its cost is tracked.
 
-Needs Node.js 20+, `git`, `omp` or Claude Code (signed in), and `gh` (signed in) for PR links.
+## Setup
 
-```sh
-npm install -g github:Samratkashipathi/pr-review-agent
-pr-review doctor   # checks git, gh, omp/claude and your repositories folder
-pr-review          # starts the server and opens the browser
-```
+1. **Install the prerequisites**
+   - [Node.js](https://nodejs.org/en/download) 20 or newer, and `git`
+   - At least one agent, signed in: [omp](https://omp.sh) (run `omp` once to sign in) or [Claude Code](https://code.claude.com/docs/en/setup) (run `claude` once to sign in)
+   - [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Needed for PR links; pasted diffs work without it.
 
-Run the install command again to update.
+2. **Install PR Review Agent**
+
+   ```sh
+   npm install -g Samratkashipathi/pr-review-agent          # latest from main
+   npm install -g Samratkashipathi/pr-review-agent#v0.4.0   # a tagged release
+   ```
+
+   npm installs straight from GitHub; nothing is published to the npm registry.
+
+3. **Check the machine**
+
+   ```sh
+   pr-review doctor
+   ```
+
+   It checks Node.js, git, gh, omp/Claude Code and your repositories folder, and prints how to fix anything missing.
+
+4. **Start it**
+
+   ```sh
+   pr-review
+   ```
+
+   This opens the browser, signed in. Set your repositories folder (where your git clones live, e.g. `~/code`) under **Agent and repository options** on the home page; it is saved for later runs. `pr-review --repos-root <folder>` sets it for one run. Without a matching local clone, the tool makes its own clone under `~/.pr-review-agent`.
+
+## Usage
+
+Paste a PR link (`https://github.com/owner/repo/pull/123`, `owner/repo#123`) or a unified diff and start the review. Your clones are never modified: the agent reads a separate worktree of the PR head.
+
+| Command | |
+|---|---|
+| `pr-review` | Start the server and open the browser (or open the one already running) |
+| `pr-review open` | Open the running server, signed in, and print its link |
+| `pr-review doctor` | Check this machine |
 
 | Option | |
 |---|---|
@@ -21,18 +53,29 @@ Run the install command again to update.
 | `--engine omp\|claude` | Preferred agent when both are installed |
 | `--no-open` | Do not open the browser |
 
-## Usage
+Every agent run uses your own omp or Claude Code account, so it counts against your plan or API bill. Reviews, chats and the spend log stay in `~/.pr-review-agent` (set `PR_REVIEW_HOME` to move it). Tested on macOS and Linux.
 
-Paste a PR link (`https://github.com/owner/repo/pull/123`, `owner/repo#123`) or a unified diff. Reviews, checkouts and the spend log live in `~/.pr-review-agent`.
+## Update and uninstall
+
+The home page says when a newer version exists. To update, run the install command again. To remove it:
+
+```sh
+npm uninstall -g pr-review-agent
+rm -rf ~/.pr-review-agent   # optional: deletes saved reviews and the spend log
+```
 
 ## Develop
 
 ```sh
+git clone https://github.com/Samratkashipathi/pr-review-agent.git
+cd pr-review-agent
 npm start      # prints the http://127.0.0.1:4477/?token=… link to open
 npm run open   # opens the running server, signed in
 npm test
 ```
 
+No npm dependencies; front-end libraries and the font are vendored under `public/vendor/`.
+
 ## License
 
-[MIT](LICENSE). Vendored third-party code keeps its own license: marked (MIT), DOMPurify (Apache-2.0 or MPL-2.0) and highlight.js (BSD-3-Clause), noted in their files under `public/vendor/`; Mermaid ([MIT](public/vendor/mermaid.LICENSE)); the IBM Plex fonts ([SIL OFL 1.1](public/vendor/fonts/OFL.txt)).
+[MIT](LICENSE). Vendored third-party code keeps its own license: marked (MIT), DOMPurify (Apache-2.0 or MPL-2.0) and highlight.js (BSD-3-Clause), noted in their files under `public/vendor/`; Mermaid ([MIT](public/vendor/mermaid.LICENSE)); the PT Mono font ([SIL OFL 1.1](public/vendor/fonts/PT-Mono-OFL.txt)).

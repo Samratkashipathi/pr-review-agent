@@ -62,5 +62,6 @@ test('update check picks the newest version tag', () => {
   assert.equal(latestTag(out), '0.10.1');
   assert.equal(compareVersions('0.10.1', '0.9.9'), 1);
   assert.equal(compareVersions('1.0.0', '1.0.0'), 0);
-  assert.equal(installSpec('git+ssh://git@github.com/acme/pr-review-agent.git'), 'github:acme/pr-review-agent');
+  assert.equal(installSpec('git+ssh://git@github.com/acme/pr-review-agent.git'), 'acme/pr-review-agent');
+  assert.equal(installSpec('git+https://github.com/acme/pr-review-agent.git'), 'acme/pr-review-agent');
 });

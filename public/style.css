@@ -2,12 +2,7 @@
    highlighter marks and margin notes. The marker yellow is reserved for
    explanations, examples and glossary terms; everything else stays quiet. */
 
-@font-face { font-family: 'IBM Plex Sans'; font-weight: 400; font-style: normal; font-display: swap; src: url('/vendor/fonts/plex-sans-400.woff2') format('woff2'); }
-@font-face { font-family: 'IBM Plex Sans'; font-weight: 400; font-style: italic; font-display: swap; src: url('/vendor/fonts/plex-sans-400i.woff2') format('woff2'); }
-@font-face { font-family: 'IBM Plex Sans'; font-weight: 500; font-style: normal; font-display: swap; src: url('/vendor/fonts/plex-sans-500.woff2') format('woff2'); }
-@font-face { font-family: 'IBM Plex Sans'; font-weight: 600; font-style: normal; font-display: swap; src: url('/vendor/fonts/plex-sans-600.woff2') format('woff2'); }
-@font-face { font-family: 'IBM Plex Mono'; font-weight: 400; font-style: normal; font-display: swap; src: url('/vendor/fonts/plex-mono-400.woff2') format('woff2'); }
-@font-face { font-family: 'IBM Plex Mono'; font-weight: 500; font-style: normal; font-display: swap; src: url('/vendor/fonts/plex-mono-500.woff2') format('woff2'); }
+@font-face { font-family: 'PT Mono'; font-weight: 400; font-style: normal; font-display: swap; src: url('/vendor/fonts/pt-mono-400.woff2') format('woff2'); }
 
 :root {
   color-scheme: dark;
@@ -30,8 +25,7 @@
   --new-line: rgba(127, 203, 154, 0.22);
   --changed: #e8a65a;
   --link: #93b7f7;
-  --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --mono: 'PT Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   --chrome-h: 112px;
   --panel-w: clamp(400px, 40vw, 620px);
   --radius-panel: 10px;
@@ -43,7 +37,7 @@
 /* Components set their own `display`, which would otherwise override the `hidden` attribute. */
 [hidden] { display: none !important; }
 html { background: var(--ink-0); -webkit-text-size-adjust: 100%; }
-body { margin: 0; color: var(--paper); font: 15px/1.6 var(--sans); text-rendering: optimizeLegibility; touch-action: manipulation; }
+body { margin: 0; color: var(--paper); font: 15px/1.6 var(--mono); text-rendering: optimizeLegibility; touch-action: manipulation; }
 h1, h2, h3, h4 { line-height: 1.25; text-wrap: balance; margin: 0; font-weight: 600; }
 h1 { font-size: 28px; letter-spacing: -0.01em; }
 h2 { font-size: 20px; }
@@ -126,7 +120,7 @@ label { font-weight: 500; }
 .pr-title { font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pr-title a { color: var(--paper); text-decoration: none; }
 .pr-title a:hover { text-decoration: underline; }
-.pr-meta { display: flex; gap: 6px 16px; align-items: center; font-size: 13.5px; color: var(--pencil); white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
+.pr-meta { display: flex; gap: 6px 12px; align-items: center; font-size: 13px; color: var(--pencil); white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
 .pr-meta::-webkit-scrollbar { display: none; }
 .tabs { display: flex; gap: 4px; padding: 0 24px; overflow-x: auto; scrollbar-width: none; }
 .tabs a { padding: 10px 14px; color: var(--pencil); text-decoration: none; border-bottom: 2px solid transparent; white-space: nowrap; font-weight: 500; }
@@ -278,7 +272,7 @@ code .term, .term:where(code *) { font-family: var(--mono); }
 .term-card:focus-within { border-color: var(--link); }
 .term-card p { margin: 0; color: var(--pencil); font-size: 14px; }
 .term-open {
-  min-height: 0; padding: 0; border: 0; background: none; font-family: var(--mono); font-size: 15px; font-weight: 500; color: var(--paper);
+  min-height: 0; padding: 0; border: 0; background: none; font-family: var(--mono); font-size: 15px; color: var(--paper);
   text-align: left; overflow-wrap: anywhere; background-image: linear-gradient(transparent 60%, var(--marker-wash) 60%);
 }
 /* The term button covers the whole card, so the card is one big target. */
@@ -353,7 +347,7 @@ code .term, .term:where(code *) { font-family: var(--mono); }
 .quote footer { margin-top: 4px; font-size: 12.5px; color: var(--pencil); }
 .ask-quote p { max-height: 6em; }
 .chat-form { display: flex; flex-direction: column; gap: 6px; padding: 12px 22px 16px; border-top: 1px solid var(--rule); background: var(--ink-1); }
-.chat-form textarea { font-family: var(--sans); font-size: 14px; max-height: 30dvh; }
+.chat-form textarea { font-size: 14px; max-height: 30dvh; }
 .chat-actions { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
 .chat-actions .hint { margin: 0; font-size: 13px; }
 /* The quoted text a panel message replies to, above the composer's text box. */
@@ -457,7 +451,7 @@ pre.out { font-size: 12.5px; }
 .filelist .ord { grid-area: ord; align-self: start; min-width: 1.6em; text-align: center; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink-0); background: var(--marker); border-radius: 99px; margin-top: 2px; }
 .filelist button:hover { background: var(--ink-1); }
 .filelist .fname { grid-area: name; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 13px; }
-.filelist .fname small { display: block; color: var(--faint); font-family: var(--sans); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.filelist .fname small { display: block; color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .filelist .stat { grid-area: stat; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .filelist .st { grid-area: st; }
 .st { font-size: 12px; color: var(--changed); text-transform: capitalize; }
@@ -497,7 +491,7 @@ table.diff td.empty { background: repeating-linear-gradient(135deg, transparent 
 table.diff tr.hunk td { background: var(--ink-1); color: var(--pencil); padding: 5px 12px; font-size: 12px; border-block: 1px solid var(--rule); }
 table.diff.mini { border: 1px solid var(--rule); margin-top: 8px; }
 /* Top of each file in the diff: its review step, then one note per change. */
-.file-top { padding: 12px 14px 2px; font: 14px/1.55 var(--sans); white-space: normal; border-bottom: 1px solid var(--rule); }
+.file-top { padding: 12px 14px 2px; font: 14px/1.55 var(--mono); white-space: normal; border-bottom: 1px solid var(--rule); }
 .hide-notes .file-top { display: none; }
 .file-sum { margin: 0 0 10px; padding: 12px 16px; background: var(--ink-1); border: 1px solid var(--rule); border-left: 3px solid var(--marker); border-radius: 0 var(--radius-control) var(--radius-control) 0; max-width: 110ch; }
 .file-sum p { margin: 0 0 6px; }
@@ -519,7 +513,7 @@ tbody.blk { scroll-margin-top: calc(var(--chrome-h) + 16px); }
   display: flex; flex-direction: column; gap: 6px;
 }
 .ask-title { font-weight: 600; margin: 0; }
-.ask-pop textarea { font-family: var(--sans); font-size: 14px; }
+.ask-pop textarea { font-size: 14px; }
 
 /* ---------- syntax colours ---------- */
 

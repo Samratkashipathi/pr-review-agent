@@ -6,7 +6,11 @@
   "type": "module",
   "bin": { "pr-review": "bin/pr-review.mjs" },
   "files": ["bin", "lib", "public", "server.mjs", "README.md"],
-  "repository": { "type": "git", "url": "git+ssh://git@github.com/Samratkashipathi/pr-review-agent.git" },
+  "repository": { "type": "git", "url": "git+https://github.com/Samratkashipathi/pr-review-agent.git" },
+  "homepage": "https://github.com/Samratkashipathi/pr-review-agent#readme",
+  "bugs": "https://github.com/Samratkashipathi/pr-review-agent/issues",
+  "author": "Samrat K S",
+  "keywords": ["pull-request", "code-review", "github", "claude-code", "omp", "cli"],
   "scripts": {
     "start": "node server.mjs",
     "open": "node bin/pr-review.mjs open",
