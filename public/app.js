@@ -1554,7 +1554,7 @@ function getMermaid() {
       securityLevel: 'strict',
       theme: 'base',
       themeVariables: {
-        fontFamily: "'PT Mono', ui-monospace, monospace",
+        fontFamily: 'IBM Plex Sans, system-ui, sans-serif',
         fontSize: '14px',
         primaryColor: '#232937',
         primaryTextColor: '#e7e9ef',

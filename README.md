@@ -74,8 +74,8 @@ npm run open   # opens the running server, signed in
 npm test
 ```
 
-No npm dependencies; front-end libraries and the font are vendored under `public/vendor/`.
+No npm dependencies; front-end libraries and fonts are vendored under `public/vendor/`.
 
 ## License
 
-[MIT](LICENSE). Vendored third-party code keeps its own license: marked (MIT), DOMPurify (Apache-2.0 or MPL-2.0) and highlight.js (BSD-3-Clause), noted in their files under `public/vendor/`; Mermaid ([MIT](public/vendor/mermaid.LICENSE)); the PT Mono font ([SIL OFL 1.1](public/vendor/fonts/PT-Mono-OFL.txt)).
+[MIT](LICENSE). Vendored third-party code keeps its own license: marked (MIT), DOMPurify (Apache-2.0 or MPL-2.0) and highlight.js (BSD-3-Clause), noted in their files under `public/vendor/`; Mermaid ([MIT](public/vendor/mermaid.LICENSE)); the IBM Plex Sans ([SIL OFL 1.1](public/vendor/fonts/IBM-Plex-OFL.txt)) and JetBrains Mono ([SIL OFL 1.1](public/vendor/fonts/JetBrains-Mono-OFL.txt)) fonts.
