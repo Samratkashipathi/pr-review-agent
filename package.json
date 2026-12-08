@@ -2,6 +2,7 @@
   "name": "pr-review-agent",
   "version": "0.4.0",
   "description": "Local web UI that explains a pull request with your own omp or Claude Code",
+  "license": "MIT",
   "type": "module",
   "bin": { "pr-review": "bin/pr-review.mjs" },
   "files": ["bin", "lib", "public", "server.mjs", "README.md"],
